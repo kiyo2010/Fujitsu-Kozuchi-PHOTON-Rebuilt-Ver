@@ -1323,8 +1323,15 @@ public:
             result.insert(result.end(), prompt.begin() + first, prompt.begin() + last);
         };
         std::sort(selected.begin(), selected.end());
-        for (size_t i : selected) append(records[i].start, records[i].end);
-        if (bridge < cutoff) append(bridge, cutoff);
+        // Split windows can overlap. Emit each source position at most once.
+        int emitted_end = 0;
+        for (size_t i : selected) {
+            const auto & record = records[i];
+            const int first = std::max(record.start, emitted_end);
+            if (first < record.end) append(first, record.end);
+            emitted_end = std::max(emitted_end, record.end);
+        }
+        if (std::max(bridge, emitted_end) < cutoff) append(std::max(bridge, emitted_end), cutoff);
         return result;
     }
 
@@ -1732,25 +1739,36 @@ private:
         }
         for (size_t i = 0; i < query.size(); ++i)
             record_weights[i] = std::log1p(double(query_start - begin) / (1.0 + counts[i]));
-        std::vector<std::pair<int,int>> candidates;
+        struct Candidate { int a, b; bool excluded; };
+        std::vector<Candidate> candidates;
         candidates.reserve(lines.size());
         const int max_rec = std::max(4, 2 * limit);
         const int step_rec = std::max(4, limit);
         for (const auto & line : lines) {
             const auto [la, lb] = line;
             if (lb > query_start || lb - la < 3) continue;
+            // A continuation window must inherit its original record's exclusion.
+            bool excluded = false;
+            if (lb - la > max_rec && !labels.empty()) {
+                std::string raw_line;
+                for (int i = la; i < lb; ++i) raw_line += cache.at(prompt[i]);
+                const auto heading = record_heading(raw_line);
+                excluded = std::any_of(labels.begin(),labels.end(),[&](const std::string & label) {
+                    return heading.find(label) != std::string_view::npos;
+                });
+            }
             if (lb - la <= max_rec) {
-                candidates.push_back({la, lb});
+                candidates.push_back({la, lb, excluded});
             } else {
                 for (int s = la; s < lb; s += step_rec) {
                     const int e = std::min(lb, s + max_rec);
-                    if (e - s >= 3) candidates.push_back({s, e});
+                    if (e - s >= 3) candidates.push_back({s, e, excluded});
                     if (e == lb) break;
                 }
             }
         }
         for (const auto & line : candidates) {
-            const auto [a,b] = line;
+            const auto [a,b,line_excluded] = line;
             if (b > query_start || b-a < 3 || b-a > max_rec ||
                 std::any_of(prompt.begin()+a,prompt.begin()+b,[&](llama_token token) {
                     return llama_vocab_is_control(vocab,token);
@@ -1768,7 +1786,7 @@ private:
             std::string raw;
             for (int i = a; i < b; ++i) raw += cache.at(prompt[i]);
             const auto heading = record_heading(raw);
-            const bool excluded = std::any_of(labels.begin(),labels.end(),[&](const std::string & label) {
+            const bool excluded = line_excluded || std::any_of(labels.begin(),labels.end(),[&](const std::string & label) {
                 return heading.find(label) != std::string_view::npos;
             });
             const bool has_reference = std::any_of(references.begin(),references.end(),[&](const std::string & ref) {
