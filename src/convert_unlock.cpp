@@ -2644,12 +2644,15 @@ static void calibrate_portable(const char * path, int threads, const GpuOptions 
     while (std::getline(std::cin, line)) {
         try {
             const auto request = json::parse(line);
+            const auto prefix_policy = request.value("teacher_prefix_policy", std::string("experimental"));
+            require(prefix_policy == "experimental" || prefix_policy == "serving",
+                    "teacher_prefix_policy must be experimental or serving");
             const auto description = request.at("hierarchy");
             const LearnedHierarchy hierarchy(fs::u8path(description.at("weights").get<std::string>()),
                                              weights.width, description);
             const auto & rows = request.at("examples");
             double loss = 0;
-            size_t count = 0;
+            size_t count = 0, teacher_latent_rows_peak = 0;
             for (const auto & row : rows) {
                 auto ids = row.at("ids").get<std::vector<llama_token>>();
                 const auto offset = row.at("prompt_tokens").get<size_t>();
@@ -2657,12 +2660,18 @@ static void calibrate_portable(const char * path, int threads, const GpuOptions 
                         "calibration row must contain compressed prompt and a response");
                 std::vector<llama_token> response(ids.begin() + offset, ids.end());
                 ids.resize(offset);
-                loss += hiergen(hierarchy, weights, model.get(), ids, response.size(), threads,
-                                nullptr, {}, {}, {}, &response).at("teacher_nll").get<double>();
+                const auto score = hiergen(hierarchy, weights, model.get(), ids, response.size(), threads,
+                                           nullptr, {}, {}, {}, &response, {}, {}, false, -1, prefix_policy == "experimental");
+                loss += score.at("teacher_nll").get<double>();
+                teacher_latent_rows_peak =
+                    std::max(teacher_latent_rows_peak, score.at("teacher_latent_rows_peak").get<size_t>());
                 count += response.size();
             }
             require(count > 0 && std::isfinite(loss), "invalid native calibration result");
-            write_json({{"tokens", count}, {"nll", loss / count}});
+            write_json({{"tokens", count}, {"nll", loss / count},
+                        {"teacher_latent_rows_peak", teacher_latent_rows_peak},
+                        {"teacher_prefix_policy", prefix_policy},
+                        {"serving_latent_prefix_eligible", hierarchy.has_learned_converter()}});
         } catch (const std::exception & error) {
             write_json({{"error", error.what()}});
         }

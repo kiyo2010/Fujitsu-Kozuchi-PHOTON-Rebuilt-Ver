@@ -557,7 +557,8 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     const TokenObserver & observe, ResponseStarts starts,
                     const std::vector<llama_token> * teacher = nullptr,
                     SamplingParams sampling = {}, RenderedUserSpan rendered = {},
-                    bool header_first = false, int inkling_header_begin = -1) {
+                    bool header_first = false, int inkling_header_begin = -1,
+                    bool allow_experimental_teacher_prefix = true) {
     using Clock = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int chunk = hierarchy.chunk;
@@ -594,9 +595,11 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
     const auto user_header = recall.user_header_range();
     const int user_hdr_begin = user_header.first;
     const int user_hdr_end = user_header.second;
-    const bool use_latent_prefix = hierarchy.has_learned_converter() || teacher != nullptr;
+    const bool use_latent_prefix = hierarchy.has_learned_converter() ||
+                                   (teacher && allow_experimental_teacher_prefix);
     int archived = archive;
     int copied = 0;
+    size_t teacher_latent_rows_peak = 0;
     int header_first_rebuilds = 0;
     std::vector<llama_token> header_first_ids;
     const auto apply_parent = [&](bool rollover) {
@@ -629,6 +632,7 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
                     }
                 }
                 local.prefill_latents(prefix_latents, true, use_mtp);
+                if (teacher) teacher_latent_rows_peak = std::max(teacher_latent_rows_peak, prefix_latents.size());
             }
         }
         if (!turn.prefix.empty()) {
@@ -921,6 +925,9 @@ static json hiergen(const LearnedHierarchy & hierarchy, Weights & weights, llama
         result["header_first_rebuilds"] = header_first_rebuilds;
         result["header_first_ids"] = header_first_ids;
     }
-    if (teacher) result["teacher_nll"] = teacher_nll;
+    if (teacher) {
+        result["teacher_nll"] = teacher_nll;
+        result["teacher_latent_rows_peak"] = teacher_latent_rows_peak;
+    }
     return result;
 }
