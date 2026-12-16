@@ -204,9 +204,6 @@ def main(argv: list[str] | None = None) -> int:
         return {key: sum(item[key] for item in totals) / len(totals) for key in keys}
 
     history = []
-    best_state = {k: v.detach().cpu().clone() for k, v in encoder.state_dict().items()}
-    global_best = None
-
     for stage in curriculum.stages:
         if stage.steps <= 0:
             continue
@@ -242,11 +239,7 @@ def main(argv: list[str] | None = None) -> int:
         encoder.load_state_dict({k: v.to(device) for k, v in stage_best_state.items()})
         after = eval_stage(stage)
         history.append({"stage": stage.name, "before": before, "after": after})
-        if global_best is None or after["total"] < global_best:
-            global_best = after["total"]
-            best_state = {k: v.detach().cpu().clone() for k, v in encoder.state_dict().items()}
-
-    encoder.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+    # Each stage restores its own best state; totals are not comparable across stages.
     args.output.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "encoder": encoder.state_dict(),
