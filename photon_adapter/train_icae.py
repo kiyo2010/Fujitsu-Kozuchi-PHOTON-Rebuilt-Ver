@@ -9,6 +9,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from collections import OrderedDict
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -25,6 +26,48 @@ from photon_adapter.runtime_utils import (
     save_json,
     tokenize_transformers,
 )
+
+
+class TeacherLogitCache:
+    """Bounded, session-local CPU cache for already-frozen teacher outputs."""
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max_bytes
+        self.bytes = 0
+        self.hits = self.misses = self.evictions = 0
+        self._entries = OrderedDict()
+
+    def get(self, row, device):
+        key = id(row)
+        record = self._entries.get(key)
+        if record is None:
+            self.misses += 1
+            return None
+        self._entries.move_to_end(key)
+        self.hits += 1
+        return record[1].to(device=device)
+
+    def put(self, row, tensor):
+        nbytes = tensor.numel() * tensor.element_size()
+        if nbytes > self.max_bytes:
+            return
+        # Copy the cropped view, not the complete forward's temporary storage.
+        # Never change the original teacher dtype.
+        stored = tensor.detach().to(device="cpu", copy=True).contiguous()
+        key = id(row)
+        old = self._entries.pop(key, None)
+        if old is not None:
+            self.bytes -= old[2]
+        while self._entries and self.bytes + nbytes > self.max_bytes:
+            _, (_, _, removed) = self._entries.popitem(last=False)
+            self.bytes -= removed
+            self.evictions += 1
+        self._entries[key] = (row, stored, nbytes)  # Retain the identity until evicted.
+        self.bytes += nbytes
+
+    def audit(self):
+        return {"max_bytes": self.max_bytes, "bytes": self.bytes, "entries": len(self._entries),
+                "hits": self.hits, "misses": self.misses, "evictions": self.evictions}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -59,6 +102,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Conditioning path: soft prompt concat vs memory KV cache")
     parser.add_argument("--init-adapter", type=Path, default=None,
                         help="Warm-start from an existing icae_p0 checkpoint")
+    parser.add_argument("--teacher-cache-mb", type=int, default=0, metavar="MIB",
+                        help="Opt in to an ICAE frozen-teacher logits cache, preserving dtype (0–256 MiB; default off)")
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument(
         "--select-by",
@@ -77,6 +122,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.gradient_checkpointing and args.inject != "soft_prompt":
         parser.error("--gradient-checkpointing requires --inject soft_prompt")
+    if not 0 <= args.teacher_cache_mb <= 256:
+        parser.error("--teacher-cache-mb must be between 0 and 256 MiB")
     curriculum = icae_p0_curriculum(ae_steps=args.ae_steps, qa_steps=args.qa_steps, lr=args.lr)
     train_rows, val_rows = load_split_jsonl(args.train, args.validation)
     if "document" not in train_rows[0]:
@@ -162,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     }, ensure_ascii=False), flush=True)
 
     embed = model.get_input_embeddings()
+    teacher_cache = TeacherLogitCache(args.teacher_cache_mb * 1024 * 1024) if args.teacher_cache_mb else None
 
     def row_parts(row: dict):
         doc_ids = torch.tensor(row["document_ids"], device=device)
@@ -243,13 +291,31 @@ def main(argv: list[str] | None = None) -> int:
                 model, student_inputs[None], encoder.lora_modules, past_key_values=past,
             )[0, -len(r_ids):]
             qa = torch.nn.functional.cross_entropy(student_logits.float(), r_ids)
-            teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
-            teacher_emb = embed(teacher_ids)
             response_start = len(doc_ids) + len(q_ids)
-            kl = isolated_qa_kl(
-                model, prefix, teacher_emb, response_start, r_ids, encoder.lora_modules,
-                past_key_values=past, student_logits=student_logits,
-            )
+            if teacher_cache is None:
+                teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
+                teacher_emb = embed(teacher_ids)
+                kl = isolated_qa_kl(
+                    model, prefix, teacher_emb, response_start, r_ids, encoder.lora_modules,
+                    past_key_values=past, student_logits=student_logits,
+                )
+            else:
+                teacher_logits = teacher_cache.get(row, device)
+                if teacher_logits is None:
+                    teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
+                    teacher_emb = embed(teacher_ids)
+                    with torch.no_grad():
+                        # The immediately preceding frozen student decode disabled LoRA,
+                        # as in the original isolated_qa_kl teacher forward.
+                        teacher_logits = model(inputs_embeds=teacher_emb[:-1][None], use_cache=False).logits[
+                            0, response_start - 1 : response_start - 1 + len(r_ids)
+                        ]
+                    teacher_cache.put(row, teacher_logits)
+                kl = isolated_qa_kl(
+                    model, prefix, None, response_start, r_ids, encoder.lora_modules,
+                    past_key_values=past, student_logits=student_logits,
+                    teacher_logits=teacher_logits,
+                )
         win_ids, win_emb = ae_window(row, doc_ids, doc_emb, step_index)
         ae = ae_full_loss(
             model, encoder.ae_prefix(memory)[0], win_emb, win_ids, encoder.lora_modules,
@@ -387,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
             "greedy_limit": args.greedy_limit,
             "inject": args.inject,
             **({"gradient_checkpointing": True} if args.gradient_checkpointing else {}),
+            **({"teacher_logit_cache": teacher_cache.audit()} if teacher_cache is not None else {}),
             "init_adapter": str(args.init_adapter) if args.init_adapter else None,
         },
     }

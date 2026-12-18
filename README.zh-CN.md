@@ -9,9 +9,11 @@ PHOTON Rebuilt 是参考公开发表的 PHOTON 论文独立实现的项目。
 
 PHOTON Rebuilt 将兼容的 GGUF 文本模型转换为 `.photon` 模型包，以便通过 PHOTON HierGen 在本地运行。**Shino Engine** 是加载这些模型包的运行时。模型包包含原模型权重、层级附加权重和运行配置。原模型权重按原字节保存。
 
-## α1.4.1 (experimental prerelease)
+## α1.4.2 (experimental prerelease)
 
-[α1.4.1 发布说明](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.1-alpha) · [更新日志](CHANGELOG.md)
+[α1.4.2 发布说明](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.2-alpha) · [更新日志](CHANGELOG.md)
+
+α1.4.2 增加了可选的 ICAE 编码器梯度检查点、有容量上限的冻结教师 logits 缓存，以及实验性的 HierGen 通道跳过。以上选项默认关闭。测试验证了特定功能路径，未确认训练提速或阅读准确率提升。
 
 α1.4.1 集成了 8 项社区 PR。CUDA 行切分为实验功能：使用额外打补丁的后端，在 RTX 5090 和 RTX 3060 上验证了 Inkling2-mini 的基本运行。标准 CUDA 构建的默认行为不变。请参阅[实验说明](experimental/cuda-row/README.md)；尚未验证速度或准确率提升。
 

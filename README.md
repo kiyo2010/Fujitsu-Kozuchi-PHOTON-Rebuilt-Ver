@@ -9,9 +9,11 @@ This is an unofficial implementation, not an official Fujitsu project.
 
 PHOTON Rebuilt converts compatible GGUF text models into `.photon` bundles for local inference with PHOTON HierGen. **Shino Engine** is the runtime that runs these bundles. A bundle contains the original model weights, hierarchy weights, and runtime configuration. The original weights are stored byte for byte.
 
-## α1.4.1 (experimental prerelease)
+## α1.4.2 (experimental prerelease)
 
-[α1.4.1 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.1-alpha) · [Changelog](CHANGELOG.md)
+[α1.4.2 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.2-alpha) · [Changelog](CHANGELOG.md)
+
+α1.4.2 adds opt-in ICAE encoder gradient checkpointing and a bounded cache for frozen-teacher logits, plus an experimental HierGen channel-skipping option. These options are off by default. Tests confirm specific execution paths, not faster training or improved reading accuracy.
 
 α1.4.1 integrates eight community PRs. Experimental CUDA row splitting was smoke-tested with Inkling2-mini on an RTX 5090 and an RTX 3060 using a separately patched backend. Standard CUDA builds remain unchanged. See [the experiment instructions](experimental/cuda-row/README.md); no speed or accuracy gain is claimed.
 
