@@ -64,10 +64,12 @@ def test_serving_prefix_outcome_preserves_candidate_evidence(monkeypatch, tmp_pa
     monkeypatch.setattr(calibration, "GGUFReader", lambda _: SimpleNamespace(tensors=[table]))
     monkeypatch.setattr(calibration, "dequantize", lambda sample, _: sample)
     monkeypatch.setattr(calibration, "examples", lambda path: [{"prompt": str(path)}])
-    monkeypatch.setattr(calibration, "tokenize", lambda _worker, _source, rows, *_: [
-        dict(rows[0], ids=list(range(6)), prompt_tokens=4),
-        dict(rows[0], ids=list(range(8)), prompt_tokens=5),
-    ])
+    def tokenize_pair(_worker, _source, train, validation, *_):
+        def rows(items):
+            return [dict(items[0], ids=list(range(6)), prompt_tokens=4),
+                    dict(items[0], ids=list(range(8)), prompt_tokens=5)]
+        return rows(train), rows(validation)
+    monkeypatch.setattr(calibration, "tokenize_pair", tokenize_pair)
     monkeypatch.setattr(calibration, "digest", lambda _: "digest")
     writes = []
 

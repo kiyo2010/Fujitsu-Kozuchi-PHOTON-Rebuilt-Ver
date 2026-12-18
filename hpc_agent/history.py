@@ -27,11 +27,11 @@ class TrialHistory:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.records: list[TrialRecord] = []
         if self.path.is_file():
-            for line in self.path.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                raw = json.loads(line)
-                self.records.append(TrialRecord(**raw))
+            with self.path.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    for record in line.splitlines():
+                        if record.strip():
+                            self.records.append(TrialRecord(**json.loads(record)))
 
     def append(self, record: TrialRecord) -> None:
         self.records.append(record)

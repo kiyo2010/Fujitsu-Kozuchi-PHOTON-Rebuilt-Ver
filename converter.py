@@ -291,7 +291,7 @@ def calibrate(args,source,source_hash,sidecar,parity):
 
 def auto_corpus(directory,chunk,maximum,worker,source):
     import random
-    from calibration_data import encode_examples
+    from calibration_data import TokenizerSession
 
     rng=random.Random(1778)
     codes=[]
@@ -319,33 +319,34 @@ def auto_corpus(directory,chunk,maximum,worker,source):
         raise ValueError("automatic calibration requires a chunk of 4–2048 tokens and room for its answer")
     low,high=0,chunk
     lines=chunk//5+2
-    while low<=high:
-        rows=[]
-        for index,code in enumerate(codes):
-            fact_fmt,filler_fmt,question=templates[(index+index//3)%len(templates)]
-            slot=index%3
-            if slot==0:
-                before=0
-            elif slot==1:
-                before=lines//2
+    with TokenizerSession(worker,source) as tok_session:
+        while low<=high:
+            rows=[]
+            for index,code in enumerate(codes):
+                fact_fmt,filler_fmt,question=templates[(index+index//3)%len(templates)]
+                slot=index%3
+                if slot==0:
+                    before=0
+                elif slot==1:
+                    before=lines//2
+                else:
+                    before=lines-(lines//4)
+                head="".join(filler_fmt.format(i=i) for i in range(before))
+                tail="".join(filler_fmt.format(i=i) for i in range(before,lines))
+                rows.append({"prompt":head+fact_fmt.format(code=code)+tail+question,
+                             "response":f"{code}.\n"})
+            encoded=tok_session.encode(rows)
+            if any(len(row["ids"])>maximum for row in encoded):
+                high=lines-1
+            elif any(row["prompt_tokens"]<chunk for row in encoded):
+                low=lines+1
             else:
-                before=lines-(lines//4)
-            head="".join(filler_fmt.format(i=i) for i in range(before))
-            tail="".join(filler_fmt.format(i=i) for i in range(before,lines))
-            rows.append({"prompt":head+fact_fmt.format(code=code)+tail+question,
-                         "response":f"{code}.\n"})
-        encoded=encode_examples(worker,source,rows)
-        if any(len(row["ids"])>maximum for row in encoded):
-            high=lines-1
-        elif any(row["prompt_tokens"]<chunk for row in encoded):
-            low=lines+1
+                break
+            lines=(low+high)//2
         else:
-            break
-        lines=(low+high)//2
-    else:
-        raise ValueError(f"automatic calibration examples cannot fit chunk {chunk} "
-                         f"and token budget {maximum}; supply --train and --validation "
-                         "or adjust the calibration dimensions")
+            raise ValueError(f"automatic calibration examples cannot fit chunk {chunk} "
+                             f"and token budget {maximum}; supply --train and --validation "
+                             "or adjust the calibration dimensions")
 
     for split,batch in (("train",rows[:8]),("validation",rows[8:])):
         with (directory/(split+".jsonl")).open("w",encoding="utf-8") as stream:

@@ -1,4 +1,5 @@
 """PHOTON v1 single-file container."""
+import errno
 import hashlib
 import json
 import os
@@ -23,6 +24,18 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _sample_slices(size):
+    if size <= 4 * SAMPLE_BYTES:
+        return [(0, size)]
+    span = size - SAMPLE_BYTES
+    slices = []
+    for frac in (0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0):
+        offset = max(0, min(span, int(frac * span)))
+        slices.append((offset, offset + SAMPLE_BYTES))
+    return slices
+
+
+
 def sampled_fingerprint(path,size):
     """Hash up to four 1 MiB slices (start, 33%, 66%, end) for O(1) warm-cache checks."""
     digest=hashlib.sha256()
@@ -31,11 +44,9 @@ def sampled_fingerprint(path,size):
             while data:=stream.read(SAMPLE_BYTES):
                 digest.update(data)
             return digest.hexdigest()
-        span=size-SAMPLE_BYTES
-        for frac in (0.0,1.0/3.0,2.0/3.0,1.0):
-            offset=max(0,min(span,int(frac*span)))
+        for offset, end in _sample_slices(size):
             stream.seek(offset)
-            data=stream.read(SAMPLE_BYTES)
+            data = stream.read(end - offset)
             if len(data)!=SAMPLE_BYTES:
                 raise ValueError("truncated cached PHOTON payload")
             digest.update(data)
@@ -57,11 +68,60 @@ def _build_receipt(folder,entries):
     return receipt
 
 
-def _write_receipt(folder,entries):
-    receipt=_build_receipt(folder,entries)
-    tmp=folder/(RECEIPT_NAME+".tmp")
-    tmp.write_text(json.dumps(receipt,separators=(",",":")),encoding="utf-8")
-    os.replace(tmp,folder/RECEIPT_NAME)
+def publish_new_file(source, destination):
+    """Publish a complete file atomically, never replacing an existing path."""
+    if os.name == "nt":
+        os.rename(source, destination)
+        return
+    try:
+        os.link(source, destination)
+    except OSError as link_error:
+        if link_error.errno not in (errno.EPERM, errno.ENOTSUP, errno.EXDEV):
+            raise
+        import sys
+        if not sys.platform.startswith("linux"):
+            raise
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        try:
+            rename_noreplace = libc.renameat2
+        except AttributeError:
+            raise link_error from None
+        rename_noreplace.argtypes = [
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+        ]
+        rename_noreplace.restype = ctypes.c_int
+        AT_FDCWD, RENAME_NOREPLACE = -100, 1
+        if rename_noreplace(AT_FDCWD, os.fsencode(source), AT_FDCWD,
+                            os.fsencode(destination), RENAME_NOREPLACE) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), destination) from link_error
+
+
+
+def _write_receipt(folder, entries):
+    receipt = _build_receipt(folder, entries)
+    payload=json.dumps(receipt,separators=(",",":"))
+    tmp_path=None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=folder,
+            prefix=RECEIPT_NAME+".",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path=Path(handle.name)
+            handle.write(payload)
+        os.replace(tmp_path,folder/RECEIPT_NAME)
+        tmp_path=None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _fast_verify_cached(folder,entries):
@@ -145,10 +205,7 @@ def pack(manifest,destination):
                         raise ValueError(f"file grew while packing: {path}")
             output.flush()
             os.fsync(output.fileno())
-        if os.name=="nt":
-            os.rename(temporary,destination)
-        else:
-            os.link(temporary,destination)
+        publish_new_file(temporary, destination)
     return destination.resolve()
 
 

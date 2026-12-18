@@ -10,6 +10,12 @@ PHOTON Rebuilt 是参考[市川佑馬博士等人的论文](https://aclanthology
 
 ## Community contributions / コミュニティの貢献 / 社区贡献
 
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #44](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/44) (partial / 一部 / 部分): Reuse the tokenizer for native calibration and automatic corpus sizing. / ネイティブ校正と自動コーパスのサイズ調整でトークナイザーを再利用。 / 原生校准与自动语料规模调整复用分词器。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #48](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/48) (partial / 一部 / 部分): Preserve fact lines when loading adapter JSONL records. / Adapter用JSONLの読み込み時に根拠行を保持。 / 读取 Adapter JSONL 时保留事实行。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #49](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/49) (partial / 一部 / 部分): Share the existing bundle fingerprint offsets without changing which bytes are checked. / 既存のバンドル指紋の照合範囲を変えず、オフセット計算を共通化。 / 复用现有捆绑包指纹的偏移计算，保持校验字节范围不变。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #50](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/50) (partial / 一部 / 部分): Read trial history incrementally without changing trial ranking or SSH behavior. / 試行履歴を逐次読み込み。試行の順位付けとSSH動作は変更なし。 / 逐行读取试验历史，保持试验排名和 SSH 行为不变。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #62](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/62) (partial / 一部 / 部分): Harden bundle and sidecar publication against accidental overwrite and retain original errors on pipe closure. / バンドルとサイドカーの書き込み時に意図しない上書きを防ぎ、パイプ終了時の元のエラーを保持。 / 防止写入捆绑包及 sidecar 时意外覆盖，并保留管道关闭时的原始错误。
+
 
 - [@chriskzy](https://github.com/chriskzy), [PR #29](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/29): Audit native calibration with the serving prefix policy. / 運用時のプレフィル条件でネイティブ校正を検証。 / 按服务端前缀策略验证原生校准。
 - [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #34](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/34): Add warm-cache receipts and opt-in full verification. / 展開済みキャッシュの軽量確認と任意の全量照合。 / 增加缓存快速校验及可选全量验证。
