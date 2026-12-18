@@ -10,6 +10,8 @@ PHOTON Rebuilt 是参考[市川佑馬博士等人的论文](https://aclanthology
 
 ## Community contributions / コミュニティの貢献 / 社区贡献
 
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #85](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/85) (adapted / 調整して取り込み / 经调整): Provide opt-in TEAL-style HierGen channel skipping. / HierGenに任意のTEAL方式チャネル省略を追加。 / 为 HierGen 添加可选的 TEAL 通道跳过。
+
 - [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #44](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/44) (partial / 一部 / 部分): Reuse the tokenizer for native calibration and automatic corpus sizing. / ネイティブ校正と自動コーパスのサイズ調整でトークナイザーを再利用。 / 原生校准与自动语料规模调整复用分词器。
 - [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #48](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/48) (partial / 一部 / 部分): Preserve fact lines when loading adapter JSONL records. / Adapter用JSONLの読み込み時に根拠行を保持。 / 读取 Adapter JSONL 时保留事实行。
 - [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #49](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/49) (partial / 一部 / 部分): Share the existing bundle fingerprint offsets without changing which bytes are checked. / 既存のバンドル指紋の照合範囲を変えず、オフセット計算を共通化。 / 复用现有捆绑包指纹的偏移计算，保持校验字节范围不变。

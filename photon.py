@@ -3,6 +3,7 @@ import argparse
 import codecs
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 from uuid import uuid4
 import re
@@ -92,7 +93,7 @@ def render_request(render, history, *, header_first=False):
     return request
 
 
-def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False, compact_kv=False, fast_prefill=False):
+def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_options, *, header_first=False, compact_kv=False, fast_prefill=False, teal_threshold=None):
     command=[str(worker.resolve()),"serve-internal",str(context),str(threads),device,*gpu_options]
     with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                            encoding="utf-8",bufsize=1) as proc:
@@ -109,6 +110,8 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                 raise RuntimeError("--compact-kv requires a bundle with learned HierGen weights and a compatible worker")
             if fast_prefill and not ready.get("fast_prefill"):
                 raise RuntimeError("--fast-prefill requires a bundle with learned HierGen weights and a compatible worker")
+            if teal_threshold is not None and not ready.get("teal"):
+                raise RuntimeError("--teal-threshold requires learned HierGen and a compatible worker")
             history=[]
             while True:
                 if prompt is None:
@@ -131,6 +134,8 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                     request["header_first"] = True
                 if compact_kv:
                     request["compact_kv"] = True
+                if teal_threshold is not None:
+                    request["teal_tau"] = teal_threshold
                 if fast_prefill:
                     request["fast_prefill"] = True
                 proc.stdin.write(json.dumps(request,ensure_ascii=False)+"\n")
@@ -147,6 +152,8 @@ def chat(worker,config,context,device,threads,max_tokens,prompt,render,gpu_optio
                     elif "error" in result:
                         raise RuntimeError(result["error"])
                     elif "tokens" in result:
+                        if teal_threshold is not None:
+                            print("TEAL "+json.dumps(result["teal"],sort_keys=True),file=sys.stderr)
                         print(decoder.decode(b"",final=True))
                         history.append({"role":"assistant","content":result["text"]})
                         break
@@ -184,15 +191,18 @@ def chat_command(argv):
                         help="Prefill eligible chat role tokens before the learned HierGen prefix")
     parser.add_argument("--compact-kv",action="store_true",help="Use Q8_0 K/V cache on the learned HierGen path")
     parser.add_argument("--fast-prefill",action="store_true",help="Opt in to grouped final-token prefill (can change generated tokens)")
+    parser.add_argument("--teal-threshold",type=float,default=None,help="Diagnostic: opt in to approximate HierGen channel skipping with explicit uniform activation threshold (not automatic calibration)")
     parser.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
     parser.add_argument("--verify-cache",action="store_true",
                         help="Recompute full SHA-256 digests of cached payloads on startup")
     args=parser.parse_args(argv)
+    if args.teal_threshold is not None and not (math.isfinite(args.teal_threshold) and 0 <= args.teal_threshold <= 3.4028234e38):
+        parser.error("--teal-threshold must be finite, nonnegative and representable as float32")
     require_gpu(parser,args)
     config=resolve(args.bundle,args.bundle_cache,verify_cache=args.verify_cache)
     render=chat_template(Path(config["source"]["path"]))
     chat(args.worker,config,args.context,args.device,args.threads,args.max_tokens,args.prompt,render,
-         gpu_arguments(args), header_first=args.header_first, compact_kv=args.compact_kv, fast_prefill=args.fast_prefill)
+         gpu_arguments(args), header_first=args.header_first, compact_kv=args.compact_kv, fast_prefill=args.fast_prefill, teal_threshold=args.teal_threshold)
     return 0
 
 

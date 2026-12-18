@@ -2436,10 +2436,14 @@ public:
                   const TokenObserver & observe = {}, ResponseStarts starts = {},
                   SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                   bool header_first = false, int inkling_header_begin = -1, bool compact_kv = false,
-                  bool fast_prefill = false) {
+                  bool fast_prefill = false, float teal_tau = -1.0f) {
         if (learned) {
-            return hiergen(*learned, weights, model.get(), prompt, budget, threads, sampler, boundary,
+            if (teal_tau >= 0) learned->set_diagnostic_tau(teal_tau);
+            else if (learned->dynamic_sparsity_enabled()) learned->disable_dynamic_sparsity();
+            auto generated = hiergen(*learned, weights, model.get(), prompt, budget, threads, sampler, boundary,
                            observe, std::move(starts), nullptr, sampling, rendered, header_first, inkling_header_begin, true, compact_kv, fast_prefill);
+            if (teal_tau >= 0) generated["teal"] = learned->sparse_observations();
+            return generated;
         }
         if (retrofit) {
             return generate_retrofit(*retrofit, weights, model.get(), prompt, budget, threads, sampler,
@@ -2929,12 +2933,13 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
     const int context_limit = std::min(context, llama_model_n_ctx_train(runtime.get()));
     write_json({{"ready", true}, {"device", options.gpu ? (any_gpu ? "gpu" : "cuda") : "cpu"},
                 {"framed_tools", !portable}, {"header_first", runtime.supports_header_first()},
-                {"compact_kv", runtime.supports_compact_kv()}, {"fast_prefill", runtime.supports_compact_kv()}});
+                {"teal",runtime.supports_compact_kv()}, {"compact_kv", runtime.supports_compact_kv()}, {"fast_prefill", runtime.supports_compact_kv()}});
     std::string line;
     while (std::getline(std::cin, line)) {
         int budget;
         bool stream, framed, stop_at_text_end, reference, omit_initial_prefix, header_first, compact_kv, fast_prefill;
         int inkling_header_begin = -1;
+        float teal_tau = -1.0f;
         std::vector<llama_token> prompt;
         RenderedUserSpan rendered;
         ResponseStarts starts;
@@ -3011,6 +3016,12 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                     "header-first requires a portable bundle with a learned converter");
             compact_kv = request.value("compact_kv", false);
             fast_prefill = request.value("fast_prefill", false);
+            if (request.contains("teal_tau")) {
+                require(request.at("teal_tau").is_number(), "teal_tau must be a finite nonnegative number");
+                teal_tau=request.at("teal_tau").get<float>();
+                require(std::isfinite(teal_tau) && teal_tau>=0 && runtime.supports_compact_kv() && !reference && !omit_initial_prefix,
+                        "teal_tau requires a nonnegative threshold and normal learned HierGen");
+            }
             require(!(compact_kv || fast_prefill) ||
                     (runtime.supports_compact_kv() && !reference && !omit_initial_prefix),
                     "compact-kv and fast-prefill require the learned HierGen generation path");
@@ -3124,7 +3135,7 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                 : reference
                     ? full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts))
                     : runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
-                                       SamplingParams{temperature, top_p, seed}, rendered, header_first, inkling_header_begin, compact_kv, fast_prefill);
+                                       SamplingParams{temperature, top_p, seed}, rendered, header_first, inkling_header_begin, compact_kv, fast_prefill, teal_tau);
             if (framed) {
                 result["text"] = detokenize(vocab, result.at("tokens").get<std::vector<llama_token>>(), true);
             }

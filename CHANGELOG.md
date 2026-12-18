@@ -2,6 +2,8 @@
 
 ## Unreleased / 未リリース / 未发布
 
+- [PR #85](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/85): `chat --teal-threshold` is an experimental, uniform activation threshold for learned HierGen, off by default. It preserves the original accumulation order for the selected up-projection channels. Positive thresholds can change responses; no speed or quality gain is claimed. / 学習済みHierGenに試験用の一律閾値 `chat --teal-threshold` を追加（既定OFF）。選択した上向き射影のチャネルは元の加算順で処理します。正の閾値では回答が変わり得ます。高速化・精度向上は未確認です。 / 新增试验选项 `chat --teal-threshold`，对已训练的 HierGen 使用统一激活阈值（默认关闭）。选定的上投影通道按原累加顺序计算。正阈值可能改变回答；未确认速度或质量提升。
+
 - [PR #44](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/44) (partial / 一部 / 部分): Reuse the tokenizer for native calibration and automatic corpus sizing. / ネイティブ校正と自動コーパスのサイズ調整でトークナイザーを再利用。 / 原生校准与自动语料规模调整复用分词器。
 - [PR #48](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/48) (partial / 一部 / 部分): Preserve fact lines when loading adapter JSONL records. / Adapter用JSONLの読み込み時に根拠行を保持。 / 读取 Adapter JSONL 时保留事实行。
 - [PR #49](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/49) (partial / 一部 / 部分): Share the existing bundle fingerprint offsets without changing which bytes are checked. / 既存のバンドル指紋の照合範囲を変えず、オフセット計算を共通化。 / 复用现有捆绑包指纹的偏移计算，保持校验字节范围不变。
