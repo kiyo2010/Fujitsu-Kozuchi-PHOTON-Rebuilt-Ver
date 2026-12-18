@@ -2,6 +2,7 @@
 
 ## Unreleased / 未リリース / 未发布
 
+- [PR #61](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/61) (partial / 一部 / 部分): Add opt-in ICAE encoder gradient checkpointing for soft-prompt training. Default training and inference are unchanged; the encoder preserves its LoRA state during backward recomputation. / ICAEのsoft-prompt学習に既定OFFの勾配チェックポイントを追加。再計算時にLoRAの状態を保持し、既定の学習・推論は変更しません。 / 为 ICAE 软提示训练添加默认关闭的梯度检查点。反向重算保持编码器的 LoRA 状态，不改变默认训练及推理。
 - [PR #85](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/85): `chat --teal-threshold` is an experimental, uniform activation threshold for learned HierGen, off by default. It preserves the original accumulation order for the selected up-projection channels. Positive thresholds can change responses; no speed or quality gain is claimed. / 学習済みHierGenに試験用の一律閾値 `chat --teal-threshold` を追加（既定OFF）。選択した上向き射影のチャネルは元の加算順で処理します。正の閾値では回答が変わり得ます。高速化・精度向上は未確認です。 / 新增试验选项 `chat --teal-threshold`，对已训练的 HierGen 使用统一激活阈值（默认关闭）。选定的上投影通道按原累加顺序计算。正阈值可能改变回答；未确认速度或质量提升。
 
 - [PR #44](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/44) (partial / 一部 / 部分): Reuse the tokenizer for native calibration and automatic corpus sizing. / ネイティブ校正と自動コーパスのサイズ調整でトークナイザーを再利用。 / 原生校准与自动语料规模调整复用分词器。

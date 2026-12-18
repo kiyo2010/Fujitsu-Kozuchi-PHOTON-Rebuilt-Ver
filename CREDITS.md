@@ -10,6 +10,7 @@ PHOTON Rebuilt 是参考[市川佑馬博士等人的论文](https://aclanthology
 
 ## Community contributions / コミュニティの貢献 / 社区贡献
 
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #61](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/61) (partial / 一部 / 部分): Opt-in gradient checkpointing for the ICAE encoder. / ICAEエンコーダー向け任意の勾配チェックポイント。 / 为 ICAE 编码器提供可选的梯度检查点。
 - [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #85](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/85) (adapted / 調整して取り込み / 经调整): Provide opt-in TEAL-style HierGen channel skipping. / HierGenに任意のTEAL方式チャネル省略を追加。 / 为 HierGen 添加可选的 TEAL 通道跳过。
 
 - [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #44](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/44) (partial / 一部 / 部分): Reuse the tokenizer for native calibration and automatic corpus sizing. / ネイティブ校正と自動コーパスのサイズ調整でトークナイザーを再利用。 / 原生校准与自动语料规模调整复用分词器。

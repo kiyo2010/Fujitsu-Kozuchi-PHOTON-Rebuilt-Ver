@@ -39,6 +39,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--compression-ratio", type=float, default=6.0)
     parser.add_argument("--lora-rank", type=int, default=8)
     parser.add_argument("--lora-alpha", type=float, default=16.0)
+    parser.add_argument("--gradient-checkpointing", action="store_true",
+                        help="Opt in to ICAE encoder gradient checkpointing (soft-prompt only)")
     parser.add_argument("--chunk", type=int, default=48)
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--ae-steps", type=int, default=300)
@@ -71,7 +73,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.gradient_checkpointing and args.inject != "soft_prompt":
+        parser.error("--gradient-checkpointing requires --inject soft_prompt")
     curriculum = icae_p0_curriculum(ae_steps=args.ae_steps, qa_steps=args.qa_steps, lr=args.lr)
     train_rows, val_rows = load_split_jsonl(args.train, args.validation)
     if "document" not in train_rows[0]:
@@ -86,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
             "soft_tokens": args.soft_tokens,
             "lora_rank": args.lora_rank,
             "inject": args.inject,
+            **({"gradient_checkpointing": True} if args.gradient_checkpointing else {}),
             "init_adapter": str(args.init_adapter) if args.init_adapter else None,
             "output": str(args.output),
         }
@@ -124,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
     encoder = ICAEEncoder(
         model, width, soft_tokens=soft, lora_rank=args.lora_rank, lora_alpha=args.lora_alpha,
         inject=args.inject,
+        gradient_checkpointing=args.gradient_checkpointing,
     ).to(device)
     if args.init_adapter is not None:
         payload = torch.load(args.init_adapter, map_location="cpu", weights_only=False)
@@ -379,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
             "select_by": args.select_by,
             "greedy_limit": args.greedy_limit,
             "inject": args.inject,
+            **({"gradient_checkpointing": True} if args.gradient_checkpointing else {}),
             "init_adapter": str(args.init_adapter) if args.init_adapter else None,
         },
     }

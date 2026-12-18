@@ -35,6 +35,7 @@ if nn is not None:
             lora_rank: int = 8,
             lora_alpha: float = 16.0,
             inject: str = "soft_prompt",
+            gradient_checkpointing: bool = False,
         ):
             _require_torch()
             super().__init__()
@@ -45,6 +46,9 @@ if nn is not None:
             self.width = width
             self.soft_tokens = soft_tokens
             self.inject = inject
+            if gradient_checkpointing and inject != "soft_prompt":
+                raise ValueError("gradient checkpointing requires soft-prompt injection")
+            self.gradient_checkpointing = bool(gradient_checkpointing)
             self.model = model
             self.memory_embeddings = nn.Parameter(torch.randn(soft_tokens, width) * 0.02)
             # Special control tokens for decoder-side AE / isolated QA (ICAE [AE]).
@@ -71,7 +75,26 @@ if nn is not None:
             inputs = self._memory_inputs(context_embeds)
             set_lora_enabled(self.lora_modules, True)
             # Encoder path: LoRA on; gradients flow into LoRA + memory embeddings.
-            hidden = self.model.model(inputs_embeds=inputs, use_cache=False).last_hidden_state
+            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+                from torch.utils.checkpoint import checkpoint
+
+                # The frozen decoder toggles LoRA before backward. Replay the encoder
+                # with the exact forward settings, then restore the caller's state.
+                enabled = tuple(module.enabled for module in self.lora_modules)
+
+                def checkpointed_backbone(embeds):
+                    previous = tuple(module.enabled for module in self.lora_modules)
+                    try:
+                        for module, active in zip(self.lora_modules, enabled):
+                            module.enabled = active
+                        return self.model.model(inputs_embeds=embeds, use_cache=False).last_hidden_state
+                    finally:
+                        for module, active in zip(self.lora_modules, previous):
+                            module.enabled = active
+
+                hidden = checkpoint(checkpointed_backbone, inputs, use_reentrant=False)
+            else:
+                hidden = self.model.model(inputs_embeds=inputs, use_cache=False).last_hidden_state
             return hidden[:, -self.soft_tokens :, :]
 
         def encode_kv(self, context_embeds: "torch.Tensor"):
