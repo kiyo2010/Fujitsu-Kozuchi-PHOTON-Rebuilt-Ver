@@ -32,3 +32,15 @@ python -m hpc_agent run --config configs/hpc.local.json --dry-run
 ## PHOTON
 
 `TrialHistory.summary()` が長い試行ログの圧縮テキストを返します。PHOTON-Adapter の memory に載せる前段として使えます。
+
+### Optional mock-only experiments
+
+The default mock solver, search policy, and numeric results do not change.
+For a separate sequential experiment, select `"tuner_mode": "golden_section"`
+and set `"guardrails": {"max_concurrent_jobs": 1}` in a JSON config. This mode
+is limited to the local mock residual and requires a separate history path
+per seed, bounds, and noise setting. It does not assume that the noisy
+residual is unimodal. `"mock_noise": "splitmix64"` independently selects a
+different deterministic mock noise distribution; results are not interchangeable
+with the default noise for a paired comparison. Neither setting enables live
+Slurm submission.

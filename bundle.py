@@ -14,6 +14,7 @@ HEADER_LIMIT=128*1024
 PARTS=("base.gguf","hierarchy.gguf")
 RECEIPT_NAME=".photon-cache-receipt.json"
 SAMPLE_BYTES=1024*1024
+COPY_CHUNK_BYTES=4*1024*1024
 
 
 def aligned(offset):
@@ -53,17 +54,21 @@ def sampled_fingerprint(path,size):
     return digest.hexdigest()
 
 
-def _build_receipt(folder,entries):
+def _build_receipt(folder,entries,precomputed_samples=None):
     receipt={"version":1,"entries":{}}
+    precomputed_samples = precomputed_samples or {}
     for entry in entries:
         path=folder/entry["name"]
         st=path.stat()
+        if st.st_size != entry["size"]:
+            raise ValueError(f"cached PHOTON payload fingerprint mismatch: {entry['name']}")
+        inline = precomputed_samples.get(entry["name"])
         receipt["entries"][entry["name"]]={
             "size":entry["size"],
             "mtime_ns":st.st_mtime_ns,
             "ino":st.st_ino,
             "sha256":entry["sha256"],
-            "sampled_sha256":sampled_fingerprint(path,entry["size"]),
+            "sampled_sha256":inline if inline is not None else sampled_fingerprint(path,entry["size"]),
         }
     return receipt
 
@@ -99,8 +104,8 @@ def publish_new_file(source, destination):
 
 
 
-def _write_receipt(folder, entries):
-    receipt = _build_receipt(folder, entries)
+def _write_receipt(folder, entries, precomputed_samples=None):
+    receipt = _build_receipt(folder, entries, precomputed_samples)
     payload=json.dumps(receipt,separators=(",",":"))
     tmp_path=None
     try:
@@ -167,6 +172,57 @@ def copy_verified(source,destination,length,expected):
         destination.write(data)
     if digest.hexdigest()!=expected:
         raise ValueError("PHOTON payload fingerprint mismatch")
+
+
+def copy_verified_with_sample(source, destination, length, expected, *, pipelined=False):
+    """Copy, verify full SHA-256, and compute cache receipt slices in the same pass.
+
+    An optional one-writer pipeline holds at most two immutable chunks in memory.
+    Wait for each write result before reusing resources or publishing a receipt.
+    """
+    if length < 0:
+        raise ValueError("PHOTON payload length must be nonnegative")
+    digest = hashlib.sha256()
+    sample_digest = hashlib.sha256()
+    slices = _sample_slices(length)
+
+    def write(data):
+        if destination.write(data) != len(data):
+            raise OSError("short write while extracting PHOTON payload")
+
+    def consume(pool=None):
+        pending = None
+        position = 0
+        while position < length:
+            data = source.read(min(COPY_CHUNK_BYTES, length - position))
+            if not data:
+                raise ValueError("truncated PHOTON payload")
+            digest.update(data)
+            end = position + len(data)
+            view = memoryview(data)
+            for low, high in slices:
+                left, right = max(position, low), min(end, high)
+                if left < right:
+                    sample_digest.update(view[left - position:right - position])
+            if pool is None:
+                write(data)
+            else:
+                if pending is not None:
+                    pending.result()
+                pending = pool.submit(write, data)
+            position = end
+        if pending is not None:
+            pending.result()
+
+    if pipelined and length > COPY_CHUNK_BYTES:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            consume(pool)
+    else:
+        consume()
+    if digest.hexdigest() != expected:
+        raise ValueError("PHOTON payload fingerprint mismatch")
+    return sample_digest.hexdigest()
 
 
 def pack(manifest,destination):
@@ -252,7 +308,29 @@ def inspect(stream):
     return header,start,sha(raw)
 
 
-def resolve(bundle,cache,*,verify_cache=False):
+def inspect_bundle_file(path, *, verify_payloads=False):
+    """Read validated container metadata; optionally stream checksums without extracting."""
+    path = Path(path)
+    with path.open("rb") as stream:
+        before = os.fstat(stream.fileno())
+        header, start, key = inspect(stream)
+        if verify_payloads:
+            class Discard:
+                def write(self, data):
+                    return len(data)
+            for entry in header["entries"]:
+                stream.seek(start + entry["offset"])
+                copy_verified(stream, Discard(), entry["size"], entry["sha256"])
+        after = os.fstat(stream.fileno())
+        get_identity = lambda x: (x.st_dev, x.st_ino, x.st_size, x.st_ctime_ns, x.st_mtime_ns)
+        if get_identity(before) != get_identity(after) or get_identity(after) != get_identity(path.stat()):
+            raise ValueError("photon container changed during inspection")
+    return {"format": header["format"], "version": header["version"], "header_sha256": key,
+            "payloads_verified": verify_payloads,
+            "entries": header["entries"], "runtime": header["runtime"]}
+
+
+def resolve(bundle,cache,*,verify_cache=False,pipeline_io=False):
     from converter import digest
     if bundle.suffix.lower()!=".photon":
         raise ValueError("runtime input must be a .photon file")
@@ -264,11 +342,14 @@ def resolve(bundle,cache,*,verify_cache=False):
             with tempfile.TemporaryDirectory(dir=cache) as temporary:
                 new=Path(temporary)/"bundle"
                 new.mkdir()
+                samples = {}
                 for entry in header["entries"]:
                     stream.seek(start+entry["offset"])
                     with (new/entry["name"]).open("xb") as output:
-                        copy_verified(stream,output,entry["size"],entry["sha256"])
-                _write_receipt(new,header["entries"])
+                        samples[entry["name"]] = copy_verified_with_sample(
+                            stream, output, entry["size"], entry["sha256"], pipelined=pipeline_io,
+                        )
+                _write_receipt(new, header["entries"], samples)
                 try:
                     new.rename(folder)
                 except OSError:

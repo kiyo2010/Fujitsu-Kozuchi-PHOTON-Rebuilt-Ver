@@ -44,6 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dtype", choices=("float32", "float16", "bfloat16"), default="float16")
     parser.add_argument("--chunk", type=int, default=64)
     parser.add_argument("--rank", type=int, default=32)
+    projection = parser.add_mutually_exclusive_group()
+    projection.add_argument("--shared-slots", action="store_true",
+                            help="opt in to experimental shared-slot projection")
+    projection.add_argument("--projection-bottleneck", type=int,
+                            help="opt in to factored projection; legacy dense remains default")
     parser.add_argument("--stages", type=int, default=3)
     parser.add_argument("--group", type=int, default=4)
     parser.add_argument("--soft-tokens", type=int, default=0,
@@ -110,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     encoder = HierarchicalEncoder(
         width, soft_tokens=soft_tokens, rank=args.rank,
         group=args.group, stages=args.stages, chunk=args.chunk,
+        shared_slots=args.shared_slots, bottleneck_dim=args.projection_bottleneck,
     ).to(device)
     injector = SoftPromptInjector(width, soft_tokens).to(device)
     params = list(encoder.parameters())  # Soft Prompt has no extra params
@@ -126,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         offset = row["prompt_tokens"]
         prompt_embeds = embeds[:offset]
         soft = encoder.encode_chunks(prompt_embeds.float()[None]).to(dtype=embeds.dtype)[0]
-        live = embeds[offset - min(args.chunk, offset):]
+        live = embeds[offset - min(args.chunk, offset):offset]
         conditioned = injector(soft[None], live[None])[0]
         return ids, embeds, offset, prompt_embeds, soft, conditioned
 
@@ -255,6 +261,10 @@ def main(argv: list[str] | None = None) -> int:
             "width": width,
             "soft_tokens": soft_tokens,
             "rank": args.rank,
+            **({"shared_slots": True} if args.shared_slots else {}),
+            **({"projection_bottleneck": args.projection_bottleneck} if args.projection_bottleneck is not None else {}),
+        **({"shared_slots": True} if args.shared_slots else {}),
+        **({"projection_bottleneck": args.projection_bottleneck} if args.projection_bottleneck is not None else {}),
             "chunk": args.chunk,
             "stages": args.stages,
             "group": args.group,

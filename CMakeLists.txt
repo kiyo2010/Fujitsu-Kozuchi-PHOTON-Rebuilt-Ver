@@ -18,6 +18,17 @@ set(LLAMA_BUILD_SERVER OFF CACHE BOOL "")
 set(GGML_NATIVE OFF CACHE BOOL "")
 set(GGML_OPENMP OFF CACHE BOOL "")
 
+option(SHINO_IPO "Enable release interprocedural optimization where supported" OFF)
+if(SHINO_IPO)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _shino_ipo_supported OUTPUT _shino_ipo_diagnostic)
+    if(_shino_ipo_supported)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+    else()
+        message(WARNING "Requested SHINO_IPO is unavailable: ${_shino_ipo_diagnostic}")
+    endif()
+endif()
+
 add_subdirectory("${SHINO_LLAMA_SOURCE}" llama EXCLUDE_FROM_ALL)
 
 add_executable(photon-core src/convert_unlock.cpp)

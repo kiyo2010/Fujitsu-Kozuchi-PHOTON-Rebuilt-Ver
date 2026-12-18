@@ -66,3 +66,25 @@ class TestTokenizerSession(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_lookup_excludes_source_and_skips_non_regular_files(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import converter
+
+    base = tmp_path / "a-base.gguf"
+    sidecar = tmp_path / "b-adapter.gguf"
+    stray = tmp_path / "c-directory.gguf"
+    base.write_bytes(b"GGUFtest")
+    sidecar.write_bytes(b"GGUFtest")
+    stray.mkdir()
+    seen = []
+    def inspect(path):
+        seen.append(path)
+        return {"source_sha256": "a"*64, "mtp_steps": 0, "salience_heads": 1,
+                "nonlinear_mlp": 0, "training_steps": 1}
+    monkeypatch.setattr(converter, "_cached_metadata_info", inspect)
+    assert converter.find_sidecar("a"*64, None, [tmp_path], source_path=base) == sidecar
+    assert seen == [sidecar]
+    assert converter.find_sidecar("a"*64, sidecar, [tmp_path], source_path=base) == sidecar
+    assert seen == [sidecar]

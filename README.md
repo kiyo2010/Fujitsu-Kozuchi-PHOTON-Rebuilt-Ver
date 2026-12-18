@@ -15,6 +15,14 @@ PHOTON Rebuilt converts compatible GGUF text models into `.photon` bundles for l
 
 α1.4.2 adds opt-in ICAE encoder gradient checkpointing and a bounded cache for frozen-teacher logits, plus an experimental HierGen channel-skipping option. These options are off by default. Tests confirm specific execution paths, not faster training or improved reading accuracy.
 
+### Cumulative α1.4.2 integration
+
+This tree extends the original α1.4.2 prerelease without changing the version number. See the [changelog](CHANGELOG.md) for the included portions and exclusions; the release link above still identifies the original tagged snapshot.
+
+The new optional runtime paths include bounded archived-record ranking, deferred coarse-context allocation, coarse prefill batching, a contiguous latent-prefix buffer, and a second same-parent proposal for stochastic MTP. The experimental exact-F16 file option stores only operators whose values survive lossless conversion and expands them to FP32 for inference. Optional training changes include a CPU teacher distribution cache, ICAE encoder checkpointing, and scoped distillation or evaluation options. Experimental paths remain off unless requested; the exact requirements vary by flag and model.
+
+CPU tests exercised normal operation and selected opt-ins. Scoped RTX 5090 tests exercised real CUDA MTP with a tiny model, and a corresponding Qwen inference case with archived ranking, coarse batching and exact-F16 storage. They do not verify full Sequoia/TriForce, every MTP execution branch, dual-GPU training, all hardware, or long-context accuracy and speed.
+
 α1.4.1 integrates eight community PRs. Experimental CUDA row splitting was smoke-tested with Inkling2-mini on an RTX 5090 and an RTX 3060 using a separately patched backend. Standard CUDA builds remain unchanged. See [the experiment instructions](experimental/cuda-row/README.md); no speed or accuracy gain is claimed.
 
 Opt in to placing the archived user role header before the learned HierGen prefix with:

@@ -17,6 +17,73 @@ def digest(ids):
     return hashlib.sha256(struct.pack(f"<{len(ids)}i", *ids)).hexdigest()
 
 
+def load_dataset_row(path: Path, row_id: str) -> dict:
+    """Stream a top-level JSON array, never matching _id values inside other rows."""
+    decoder = json.JSONDecoder()
+    found = None
+    with path.open(encoding="utf-8") as source:
+        buf = ""
+        end = False
+
+        def refill():
+            nonlocal buf, end
+            piece = source.read(256 * 1024)
+            end = not piece
+            buf += piece
+
+        def strip_available():
+            nonlocal buf
+            buf = buf.lstrip(" \t\r\n")
+            while not buf and not end:
+                refill()
+                buf = buf.lstrip(" \t\r\n")
+
+        strip_available()
+        if not buf.startswith("["):
+            raise ValueError("replay dataset must be a JSON array")
+        buf = buf[1:]
+        strip_available()
+        if not buf.startswith("]"):
+            while True:
+                while True:
+                    try:
+                        row, used = decoder.raw_decode(buf)
+                        break
+                    except json.JSONDecodeError:
+                        if end:
+                            raise
+                        refill()
+                if not isinstance(row, dict):
+                    raise ValueError("replay dataset rows must be objects")
+                if found is None and row.get("_id") == row_id:
+                    found = row
+                buf = buf[used:]
+                strip_available()
+                if buf.startswith("]"):
+                    break
+                if not buf.startswith(","):
+                    raise ValueError("invalid replay dataset row separator")
+                buf = buf[1:]
+                strip_available()
+                if buf.startswith("]"):
+                    raise ValueError("trailing comma in replay dataset")
+        buf = buf[1:]
+        strip_available()
+        if buf:
+            raise ValueError("trailing non-JSON content in replay dataset")
+    if found is None:
+        raise KeyError(f"dataset row not found: {row_id}")
+    return found
+
+
+def render_template_content(template: str, row: dict) -> str:
+    # Preserve the frozen replay's established substitution order.
+    content = template.replace("$DOC$", row["context"].strip()).replace("$Q$", row["question"].strip())
+    for choice in "ABCD":
+        content = content.replace("$C_" + choice + "$", row["choice_" + choice].strip())
+    return content
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("bundle", "worker", "dataset", "template"):
@@ -24,10 +91,8 @@ def main():
     parser.add_argument("--bundle-cache", type=Path, default=Path(".photon/bundles"))
     args = parser.parse_args()
     fixture = json.loads(Path(__file__).with_name("frozen-case.json").read_text())
-    row = next(r for r in json.loads(args.dataset.read_text()) if r["_id"] == fixture["id"])
-    content = args.template.read_text().replace("$DOC$", row["context"].strip()).replace("$Q$", row["question"].strip())
-    for choice in "ABCD":
-        content = content.replace("$C_" + choice + "$", row["choice_" + choice].strip())
+    row = load_dataset_row(args.dataset, fixture["id"])
+    content = render_template_content(args.template.read_text(encoding="utf-8"), row)
     config = resolve(args.bundle, args.bundle_cache)
     render = chat_template(Path(config["source"]["path"]))
     prompt = render([{"role": "user", "content": content}])

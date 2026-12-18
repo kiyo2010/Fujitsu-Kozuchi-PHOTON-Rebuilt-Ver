@@ -28,6 +28,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--soft-tokens", type=int, default=16)
     parser.add_argument("--rank", type=int, default=64)
+    projection = parser.add_mutually_exclusive_group()
+    projection.add_argument("--shared-slots", action="store_true",
+                            help="opt in to experimental shared-slot projection")
+    projection.add_argument("--projection-bottleneck", type=int,
+                            help="opt in to factored projection; legacy dense remains default")
+    parser.add_argument("--perceiver-dim",type=int,help="opt in to learned within-chunk attention pooling")
+    parser.add_argument("--perceiver-chunk-slots",type=int,default=1,help="retained learned slots per chunk")
     parser.add_argument("--chunk", type=int, default=64)
     parser.add_argument("--stages", type=int, default=3)
     parser.add_argument("--group", type=int, default=4)
@@ -101,6 +108,10 @@ def dry_run(args: argparse.Namespace) -> dict:
         "validation_examples": len(validation),
         "soft_tokens": args.soft_tokens,
         "rank": args.rank,
+        **({"shared_slots": True} if args.shared_slots else {}),
+        **({"projection_bottleneck": args.projection_bottleneck} if args.projection_bottleneck is not None else {}),
+        **({"perceiver_dim":args.perceiver_dim,"perceiver_chunk_slots":args.perceiver_chunk_slots}
+           if args.perceiver_dim is not None else {}),
         "chunk": args.chunk,
         "stages": args.stages,
         "group": args.group,
@@ -178,6 +189,8 @@ def train(args: argparse.Namespace) -> dict:
     encoder = HierarchicalEncoder(
         width, soft_tokens=args.soft_tokens, rank=args.rank,
         group=args.group, stages=args.stages, chunk=args.chunk,
+        shared_slots=args.shared_slots, bottleneck_dim=args.projection_bottleneck,
+        perceiver_dim=args.perceiver_dim, perceiver_chunk_slots=args.perceiver_chunk_slots,
     ).to(device)
     injector = ConditionInjector(
         width, soft_tokens=args.soft_tokens, kind=args.injector,
@@ -191,7 +204,7 @@ def train(args: argparse.Namespace) -> dict:
         offset = row["prompt_tokens"]
         prompt_embeds = embeds[:offset]
         soft = encoder.encode_chunks(prompt_embeds.float()[None]).to(dtype=embeds.dtype)
-        live = embeds[offset - min(args.chunk, offset):]
+        live = embeds[offset - min(args.chunk, offset):offset]
         conditioned = injector(soft, live[None])
         # Next-token prediction on the response span using conditioned prefix.
         response_start = offset
@@ -293,6 +306,8 @@ def train(args: argparse.Namespace) -> dict:
         encoder = HierarchicalEncoder(
             width, soft_tokens=args.soft_tokens, rank=args.rank,
             group=args.group, stages=args.stages, chunk=args.chunk,
+            shared_slots=args.shared_slots, bottleneck_dim=args.projection_bottleneck,
+            perceiver_dim=args.perceiver_dim, perceiver_chunk_slots=args.perceiver_chunk_slots,
         ).to(device)
         injector = ConditionInjector(
             width, soft_tokens=args.soft_tokens, kind=args.injector,
@@ -308,6 +323,10 @@ def train(args: argparse.Namespace) -> dict:
             "width": width,
             "soft_tokens": args.soft_tokens,
             "rank": args.rank,
+            **({"shared_slots": True} if args.shared_slots else {}),
+            **({"projection_bottleneck": args.projection_bottleneck} if args.projection_bottleneck is not None else {}),
+            **({"perceiver_dim": args.perceiver_dim, "perceiver_chunk_slots": args.perceiver_chunk_slots}
+               if args.perceiver_dim is not None else {}),
             "chunk": args.chunk,
             "stages": args.stages,
             "group": args.group,
@@ -346,6 +365,12 @@ def train(args: argparse.Namespace) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.perceiver_dim is not None:
+        if not (1 <= args.perceiver_dim <= 256 and 1 <= args.perceiver_chunk_slots <= 8 and args.perceiver_chunk_slots < args.chunk):
+            raise SystemExit("Perceiver requires key dimension 1–256 and 1–8 slots below the chunk size")
+    elif args.perceiver_chunk_slots != 1:
+        raise SystemExit("--perceiver-chunk-slots requires --perceiver-dim")
+
     if args.dry_run:
         print(json.dumps(dry_run(args), ensure_ascii=False), flush=True)
         return 0

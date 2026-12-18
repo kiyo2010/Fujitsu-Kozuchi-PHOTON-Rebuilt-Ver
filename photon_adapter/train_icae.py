@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from collections import OrderedDict
@@ -16,9 +17,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from photon_adapter.curriculum import icae_p0_curriculum, recommend_soft_tokens
+from photon_adapter.frontier_optimizers import SUPPORTED_OPTIMIZERS, build_torch_optimizer
 from photon_adapter.greedy_eval import evaluate_greedy_fact
 from photon_adapter.icae_encoder import ICAEEncoder
 from photon_adapter.losses import ae_full_loss, isolated_qa_kl, isolated_qa_loss
+from photon_adapter.lora_inject import build_lora_plus_groups
 from photon_adapter.lora_inject import set_lora_enabled
 from photon_adapter.runtime_utils import (
     load_frozen_model,
@@ -48,12 +51,19 @@ class TeacherLogitCache:
         return record[1].to(device=device)
 
     def put(self, row, tensor):
-        nbytes = tensor.numel() * tensor.element_size()
+        self._put(row, tensor.numel() * tensor.element_size(), tensor.detach())
+
+    def put_sparse(self, row, packed):
+        self._put(row, packed.nbytes, packed)
+
+    def _put(self, row, nbytes, detached):
         if nbytes > self.max_bytes:
             return
         # Copy the cropped view, not the complete forward's temporary storage.
         # Never change the original teacher dtype.
-        stored = tensor.detach().to(device="cpu", copy=True).contiguous()
+        stored = detached.to(device="cpu", copy=True)
+        if hasattr(stored, "contiguous"):
+            stored = stored.contiguous()
         key = id(row)
         old = self._entries.pop(key, None)
         if old is not None:
@@ -85,10 +95,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gradient-checkpointing", action="store_true",
                         help="Opt in to ICAE encoder gradient checkpointing (soft-prompt only)")
     parser.add_argument("--chunk", type=int, default=48)
+    parser.add_argument("--encoder-chunk-size", type=int,
+                        help="opt in to chunked ICAE memory carry (soft-prompt only)")
+    parser.add_argument("--detach-memory-between-chunks", action="store_true",
+                        help="truncate chunked encoder backpropagation; changes training objective")
     parser.add_argument("--max-tokens", type=int, default=2048)
     parser.add_argument("--ae-steps", type=int, default=300)
     parser.add_argument("--qa-steps", type=int, default=300)
     parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument(
+        "--optimizer",
+        choices=SUPPORTED_OPTIMIZERS,
+        default="adamw",
+        help="Optimizer for ICAE LoRA & memory slot training (default: adamw)",
+    )
+    parser.add_argument("--lora-plus-ratio", type=float, default=1.0,
+                        help="AdamW LoRA B learning rate multiplier (1 keeps the existing optimizer)")
+    parser.add_argument("--linear-interpolated-distill", action="store_true",
+                        help="linearly interpolate from frozen student targets to the teacher during QA")
+    parser.add_argument("--interpolation-start", type=float, default=0.4)
     parser.add_argument("--ae-max-tokens", type=int, default=512,
                         help="Cap AE reconstruction length for VRAM (rotating window if longer)")
     parser.add_argument("--ae-fact-bias", type=float, default=0.7,
@@ -102,6 +127,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Conditioning path: soft prompt concat vs memory KV cache")
     parser.add_argument("--init-adapter", type=Path, default=None,
                         help="Warm-start from an existing icae_p0 checkpoint")
+    parser.add_argument("--distill-loss", choices=("kl", "shared_skew_kl"), default="kl",
+                        help="opt in to shared-trajectory skew KL for QA, not full contrastive generation")
+    parser.add_argument("--skew-alpha", type=float, default=0.1)
+    parser.add_argument("--sparse-topk-kl", type=int, default=0,
+                        help="approximate QA distillation with retained tokens plus one tail bin (requires bounded cache)")
+    parser.add_argument("--sinkhorn-ot-weight", type=float, default=0.0,
+                        help="experimental P0 QA training-only OT alignment (CPU float32 soft prompts)")
     parser.add_argument("--teacher-cache-mb", type=int, default=0, metavar="MIB",
                         help="Opt in to an ICAE frozen-teacher logits cache, preserving dtype (0–256 MiB; default off)")
     parser.add_argument("--log-every", type=int, default=50)
@@ -111,6 +143,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="greedy_fact",
         help="Checkpoint selection: NTP eval loss (lower) or greedy fact primary (higher)",
     )
+    parser.add_argument("--greedy-eval-batch-size",type=int,default=1,
+                        help="experimental same-length soft-prompt eval batching; may change numerics")
     parser.add_argument("--greedy-limit", type=int, default=8,
                         help="Val rows for greedy_fact selection (keep small for speed)")
     parser.add_argument("--dry-run", action="store_true")
@@ -120,10 +154,41 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not 1 <= args.greedy_eval_batch_size <= 8 or (args.greedy_eval_batch_size > 1 and
+            (args.select_by != "greedy_fact" or args.inject != "soft_prompt")):
+        parser.error("greedy evaluation batching requires a size in [1,8], greedy_fact, and soft_prompt")
+    if args.encoder_chunk_size is not None and (args.encoder_chunk_size < 1 or args.inject != "soft_prompt"):
+        parser.error("--encoder-chunk-size requires a positive value and --inject soft_prompt")
+    if args.detach_memory_between_chunks and args.encoder_chunk_size is None:
+        parser.error("--detach-memory-between-chunks requires --encoder-chunk-size")
     if args.gradient_checkpointing and args.inject != "soft_prompt":
         parser.error("--gradient-checkpointing requires --inject soft_prompt")
+    if not 0.0 <= args.skew_alpha < 1.0:
+        parser.error("--skew-alpha must be finite and in [0, 1)")
+    if args.distill_loss == "kl" and args.skew_alpha != 0.1:
+        parser.error("--skew-alpha requires --distill-loss shared_skew_kl")
     if not 0 <= args.teacher_cache_mb <= 256:
         parser.error("--teacher-cache-mb must be between 0 and 256 MiB")
+    if not math.isfinite(args.lora_plus_ratio) or args.lora_plus_ratio <= 0 or (args.lora_plus_ratio != 1.0 and args.optimizer != "adamw"):
+        parser.error("--lora-plus-ratio must be positive and finite; non-default ratio requires ordinary adamw")
+    if not 0.0 <= args.interpolation_start <= 1.0:
+        parser.error("--interpolation-start must be finite and in [0,1]")
+    if args.linear_interpolated_distill and (args.distill_loss != "kl" or args.sparse_topk_kl):
+        parser.error("linear interpolation requires the dense standard forward-KL path")
+    if not args.linear_interpolated_distill and args.interpolation_start != 0.4:
+        parser.error("--interpolation-start requires --linear-interpolated-distill")
+    if not 0 <= args.sparse_topk_kl <= 1024:
+        parser.error("--sparse-topk-kl must be between 0 and 1024")
+    if args.sparse_topk_kl and (not args.teacher_cache_mb or args.distill_loss != "kl"):
+        parser.error("--sparse-topk-kl requires --teacher-cache-mb and standard forward KL")
+    if not 0.0 <= args.sinkhorn_ot_weight <= 1.0:
+        parser.error("--sinkhorn-ot-weight must be finite and in [0,1]")
+    if args.sinkhorn_ot_weight and (args.device != "cpu" or args.dtype != "float32"
+                                  or args.inject != "soft_prompt" or args.qa_steps <= 0
+                                  or not 1 <= args.soft_tokens <= 128):
+        parser.error("Sinkhorn OT requires CPU float32, soft prompts, QA steps and at most 128 slots")
+    setup_ot = ({"sinkhorn_ot_weight": args.sinkhorn_ot_weight, "sinkhorn_ot_train_only": True}
+                if args.sinkhorn_ot_weight else {})
     curriculum = icae_p0_curriculum(ae_steps=args.ae_steps, qa_steps=args.qa_steps, lr=args.lr)
     train_rows, val_rows = load_split_jsonl(args.train, args.validation)
     if "document" not in train_rows[0]:
@@ -139,6 +204,14 @@ def main(argv: list[str] | None = None) -> int:
             "lora_rank": args.lora_rank,
             "inject": args.inject,
             **({"gradient_checkpointing": True} if args.gradient_checkpointing else {}),
+            **({"encoder_chunk_size": args.encoder_chunk_size, "detach_memory_between_chunks": args.detach_memory_between_chunks} if args.encoder_chunk_size is not None else {}),
+            "optimizer": args.optimizer,
+            **({"distill_loss": args.distill_loss, "skew_alpha": args.skew_alpha} if args.distill_loss != "kl" else {}),
+            **({"sparse_topk_kl": args.sparse_topk_kl} if args.sparse_topk_kl else {}),
+            **({"lora_plus_ratio": args.lora_plus_ratio} if args.lora_plus_ratio != 1.0 else {}),
+            **({"linear_interpolated_distill": True, "interpolation_start": args.interpolation_start,
+                "heldout_distill_interpolation": 1.0} if args.linear_interpolated_distill else {}),
+            **setup_ot,
             "init_adapter": str(args.init_adapter) if args.init_adapter else None,
             "output": str(args.output),
         }
@@ -151,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
     device = torch.device(args.device)
     training, tokenizer = tokenize_transformers(args.gguf, train_rows, args.max_tokens, args.chunk)
     validation, _ = tokenize_transformers(args.gguf, val_rows, args.max_tokens, args.chunk)
+    if args.sinkhorn_ot_weight and any(not 1 <= len(row["document_ids"]) <= 512 for row in training):
+        raise ValueError("Sinkhorn OT requires full training documents in the 1–512 token budget")
     if args.digit_oversample > 0:
         extras = []
         for row in training:
@@ -178,6 +253,8 @@ def main(argv: list[str] | None = None) -> int:
         model, width, soft_tokens=soft, lora_rank=args.lora_rank, lora_alpha=args.lora_alpha,
         inject=args.inject,
         gradient_checkpointing=args.gradient_checkpointing,
+        encoder_chunk_size=args.encoder_chunk_size,
+        detach_memory_between_chunks=args.detach_memory_between_chunks,
     ).to(device)
     if args.init_adapter is not None:
         payload = torch.load(args.init_adapter, map_location="cpu", weights_only=False)
@@ -267,7 +344,31 @@ def main(argv: list[str] | None = None) -> int:
             model, prefix, emb, ids_t, encoder.lora_modules, past_key_values=past,
         )
 
-    def stage_loss(stage_name: str, row: dict, step_index: int):
+    def ot_feature_loss(memory, doc_emb):
+        from photon_adapter.merging_and_ot import sinkhorn_feature_alignment_loss
+
+        # Same backbone hidden-state space as ICAEEncoder; the frozen teacher sees
+        # the document only (no QA targets). Restore all LoRA flags on every exit.
+        enabled = tuple(m.enabled for m in encoder.lora_modules)
+        try:
+            set_lora_enabled(encoder.lora_modules, False)
+            with torch.no_grad():
+                teacher = model.model(inputs_embeds=doc_emb[None], use_cache=False).last_hidden_state
+        finally:
+            for module, active in zip(encoder.lora_modules, enabled, strict=True):
+                module.enabled = active
+        loss, plan = sinkhorn_feature_alignment_loss(memory.float(), teacher.float(),
+            eps=0.05, max_iters=50, tol=1e-6, detach_plan=True, return_plan=True)
+        with torch.no_grad():
+            error = torch.maximum((plan.sum(-1) - 1.0 / memory.shape[-2]).abs().max(),
+                                  (plan.sum(-2) - 1.0 / teacher.shape[-2]).abs().max())
+            if not torch.isfinite(loss) or not torch.isfinite(error) or error.item() > 2e-3:
+                raise ValueError("Sinkhorn OT plan did not converge within 50 iterations")
+        if not loss.requires_grad:
+            raise ValueError("Sinkhorn OT loss is detached from the encoder")
+        return loss, error
+
+    def stage_loss(stage_name: str, row: dict, step_index: int, *, interpolated_t=None, training_step=False):
         doc_ids, q_ids, r_ids, doc_emb, q_emb, r_emb = row_parts(row)
         past, memory = compress(doc_emb)
         if stage_name == "P0_full_ae":
@@ -292,12 +393,28 @@ def main(argv: list[str] | None = None) -> int:
             )[0, -len(r_ids):]
             qa = torch.nn.functional.cross_entropy(student_logits.float(), r_ids)
             response_start = len(doc_ids) + len(q_ids)
-            if teacher_cache is None:
+            if args.sparse_topk_kl:
+                from photon_adapter.sparse_teacher import pack_teacher, sparse_tail_kl
+
+                packed = teacher_cache.get(row, device)
+                if packed is None:
+                    teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
+                    teacher_emb = embed(teacher_ids)
+                    with torch.no_grad():
+                        teacher_logits = model(inputs_embeds=teacher_emb[:-1][None], use_cache=False).logits[
+                            0, response_start - 1 : response_start - 1 + len(r_ids)
+                        ]
+                        packed = pack_teacher(teacher_logits, args.sparse_topk_kl, required=r_ids)
+                    teacher_cache.put_sparse(row, packed)
+                kl = sparse_tail_kl(student_logits, packed)
+            elif teacher_cache is None:
                 teacher_ids = torch.cat((doc_ids, q_ids, r_ids), dim=0)
                 teacher_emb = embed(teacher_ids)
                 kl = isolated_qa_kl(
                     model, prefix, teacher_emb, response_start, r_ids, encoder.lora_modules,
                     past_key_values=past, student_logits=student_logits,
+                    distill_loss=args.distill_loss, skew_alpha=args.skew_alpha,
+                    interpolated_t=interpolated_t,
                 )
             else:
                 teacher_logits = teacher_cache.get(row, device)
@@ -314,6 +431,8 @@ def main(argv: list[str] | None = None) -> int:
                 kl = isolated_qa_kl(
                     model, prefix, None, response_start, r_ids, encoder.lora_modules,
                     past_key_values=past, student_logits=student_logits,
+                    distill_loss=args.distill_loss, skew_alpha=args.skew_alpha,
+                    interpolated_t=interpolated_t,
                     teacher_logits=teacher_logits,
                 )
         win_ids, win_emb = ae_window(row, doc_ids, doc_emb, step_index)
@@ -328,7 +447,13 @@ def main(argv: list[str] | None = None) -> int:
             + 0.15 * ae
             + args.fact_ae_weight * fact
         )
-        return {"total": total, "ae": ae + fact, "qa": qa, "kl": kl}
+        out = {"total": total, "ae": ae + fact, "qa": qa, "kl": kl}
+        if training_step and args.sinkhorn_ot_weight:
+            ot, marginal_error = ot_feature_loss(memory, doc_emb)
+            out["total"] = total + args.sinkhorn_ot_weight * ot
+            out["sinkhorn_ot"] = ot
+            out["sinkhorn_ot_marginal_error"] = marginal_error
+        return out
 
     @torch.no_grad()
     def eval_stage(stage_name: str) -> dict:
@@ -354,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.select_by == "greedy_fact" and stage_name == "P0_isolated_qa":
             greedy = evaluate_greedy_fact(
                 model, encoder, embed, validation, tokenizer,
-                limit=args.greedy_limit,
+                limit=args.greedy_limit,batch_size=args.greedy_eval_batch_size,
             )
             return float(greedy.get("primary_score", 0.0)), {"greedy_fact": greedy}
         return -float(ntp_eval["total"]), {}
@@ -365,7 +490,16 @@ def main(argv: list[str] | None = None) -> int:
     for stage in curriculum.stages:
         if stage.steps <= 0:
             continue
-        optimizer = torch.optim.AdamW(params, lr=stage.lr)
+        lora_groups = None
+        if args.lora_plus_ratio != 1.0:
+            lora_groups = build_lora_plus_groups(params, encoder.lora_modules, stage.lr, args.lora_plus_ratio)
+            optimizer = torch.optim.AdamW(lora_groups)
+        else:
+            optimizer = (
+                torch.optim.AdamW(params, lr=stage.lr)
+                if args.optimizer == "adamw"
+                else build_torch_optimizer(args.optimizer, params, lr=stage.lr)
+            )
         before = eval_stage(stage.name)
         before_sel, before_extra = selection_metric(stage.name, before)
         print(json.dumps({
@@ -375,18 +509,24 @@ def main(argv: list[str] | None = None) -> int:
             "select_by": args.select_by,
             "selection_score": before_sel,
             **before_extra,
+            **({"lora_plus_groups": [dict(name=g["name"], lr=g["lr"], parameter_count=len(g["params"]))
+                                     for g in optimizer.param_groups]} if lora_groups is not None else {}),
         }, ensure_ascii=False), flush=True)
         best_sel = before_sel
         stage_best = snapshot_encoder()
         for step in range(stage.steps):
             optimizer.zero_grad()
             row = training[step % len(training)]
-            parts = stage_loss(stage.name, row, step_index=step)
+            t = None
+            if args.linear_interpolated_distill and stage.name == "P0_isolated_qa":
+                progress = 1.0 if stage.steps == 1 else step / (stage.steps - 1)
+                t = args.interpolation_start + (1.0 - args.interpolation_start) * progress
+            parts = stage_loss(stage.name, row, step_index=step, interpolated_t=t, training_step=True)
             loss = parts["total"]
             if not torch.isfinite(loss):
                 raise ValueError(f"non-finite loss in {stage.name}")
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=bool(args.sinkhorn_ot_weight))
             optimizer.step()
             if (step + 1) % args.log_every == 0 or step + 1 == stage.steps:
                 score = eval_stage(stage.name)
@@ -400,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
                     "select_by": args.select_by,
                     "selection_score": sel,
                     **extra,
+                    **({"training_interpolation": t} if t is not None else {}),
                 }, ensure_ascii=False), flush=True)
                 if sel >= best_sel:
                     best_sel = sel
@@ -451,9 +592,18 @@ def main(argv: list[str] | None = None) -> int:
             "dtype": args.dtype,
             "select_by": args.select_by,
             "greedy_limit": args.greedy_limit,
+            **({"greedy_eval_batch_size": args.greedy_eval_batch_size} if args.greedy_eval_batch_size > 1 else {}),
             "inject": args.inject,
             **({"gradient_checkpointing": True} if args.gradient_checkpointing else {}),
+            **({"encoder_chunk_size": args.encoder_chunk_size, "detach_memory_between_chunks": args.detach_memory_between_chunks} if args.encoder_chunk_size is not None else {}),
             **({"teacher_logit_cache": teacher_cache.audit()} if teacher_cache is not None else {}),
+            "optimizer": args.optimizer,
+            **setup_ot,
+            **({"distill_loss": args.distill_loss, "skew_alpha": args.skew_alpha} if args.distill_loss != "kl" else {}),
+            **({"sparse_topk_kl": args.sparse_topk_kl} if args.sparse_topk_kl else {}),
+            **({"lora_plus_ratio": args.lora_plus_ratio} if args.lora_plus_ratio != 1.0 else {}),
+            **({"linear_interpolated_distill": True, "interpolation_start": args.interpolation_start,
+                "heldout_distill_interpolation": 1.0} if args.linear_interpolated_distill else {}),
             "init_adapter": str(args.init_adapter) if args.init_adapter else None,
         },
     }

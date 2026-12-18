@@ -21,8 +21,24 @@ def main():
     gpu.add_argument("--cuda",action="store_true",help="Windows: build the worker with llama.cpp's CUDA backend (CUDA Toolkit required)")
     gpu.add_argument("--metal",action="store_true",help="Apple Silicon: build with llama.cpp Metal offload")
     native_name="photon-core.exe" if os.name=="nt" else "photon-core"
+    tuning = parser.add_mutually_exclusive_group()
+    tuning.add_argument("--portable", action="store_true",
+                        help="omit host-only optimizations")
+    tuning.add_argument("--native-tuning", action="store_true",
+                        help="enable host-specific build optimizations only on this machine")
+    parser.add_argument("--ipo", action="store_true", help="enable CMake release IPO where supported")
+    parser.add_argument("--reuse-build",action="store_true",
+                        help="verify and reuse the Linux portable CPU worker by content fingerprint")
+    parser.add_argument("--force",action="store_true",help="rebuild even when --reuse-build would hit")
+    parser.add_argument("-j","--jobs",type=int,help="cap CMake parallel compiler jobs")
     parser.add_argument("--output",type=Path,default=ROOT/".build"/native_name)
     args=parser.parse_args()
+    if args.force and not args.reuse_build:
+        parser.error("--force only applies with --reuse-build")
+    if args.jobs is not None and (args.jobs < 1 or (os.name != "nt" and sys.platform != "darwin")):
+        parser.error("--jobs requires CMake on Windows or macOS and a positive limit")
+    if args.reuse_build and (not sys.platform.startswith("linux") or args.native_tuning):
+        parser.error("--reuse-build is restricted to portable Linux CPU builds")
     if args.metal and (sys.platform!="darwin" or platform.machine().lower()!="arm64"):
         parser.error("--metal requires Apple Silicon macOS")
     if args.vulkan and os.name!="nt":
@@ -57,20 +73,23 @@ def main():
                 parser.error(f"move the checkout to a shorter path: {build_dir} is too long for the Vulkan build")
             platform_options=["-A","ARM64" if arm64 else "x64",
                               f"-DGGML_VULKAN={'ON' if args.vulkan else 'OFF'}",f"-DGGML_CUDA={'ON' if args.cuda else 'OFF'}",
-                              f"-DGGML_NATIVE={'ON' if arm64 else 'OFF'}"]
+                              f"-DGGML_NATIVE={'ON' if (args.native_tuning or arm64) and not args.portable else 'OFF'}"]
             worker_name=binary.stem
         else:
             build_dir=ROOT/".build"/("macos-metal" if args.metal else "macos")
-            platform_options=[f"-DGGML_METAL={'ON' if args.metal else 'OFF'}","-DGGML_BLAS=OFF","-DGGML_CUDA=OFF"]
+            platform_options=[f"-DGGML_METAL={'ON' if args.metal else 'OFF'}","-DGGML_BLAS=OFF","-DGGML_CUDA=OFF",
+                              f"-DGGML_NATIVE={'ON' if args.native_tuning else 'OFF'}"]
             worker_name=binary.name
         subprocess.run([
             "cmake","-S",str(ROOT),"-B",str(build_dir),*platform_options,
             "-DCMAKE_BUILD_TYPE=Release","-DBUILD_SHARED_LIBS=OFF",
+            f"-DSHINO_IPO={'ON' if args.ipo else 'OFF'}",
             f"-DSHINO_LLAMA_SOURCE={headers}",f"-DSHINO_WORKER_DIR={binary.parent}",
             f"-DSHINO_WORKER_NAME={worker_name}",
         ],check=True)
         subprocess.run(["cmake","--build",str(build_dir),"--config","Release",
-                        "--target","photon-core","--parallel"],check=True)
+                        "--target","photon-core","--parallel",
+                        *([str(args.jobs)] if args.jobs is not None else [])],check=True)
         return
     if not (headers/"include/llama.h").is_file() or not (library/"libllama.so").is_file():
         parser.error("specify the matching llama.cpp checkout and shared build with --llama-source and --llama-lib")
@@ -80,12 +99,28 @@ def main():
         search_paths.append(cuda)
         cuda_runtime=["-Wl,--no-as-needed","-L",str(cuda),"-lcudart","-lcublas","-lcublasLt","-Wl,--as-needed"]
     search_path=":".join(map(str,search_paths))
-    subprocess.run(["g++","-std=c++17","-O3","-I",str(headers/"include"),
+    if args.ipo:
+        parser.error("--ipo requires the CMake source build")
+    local_flags = []
+    if args.native_tuning:
+        local_flags.append("-mcpu=native" if platform.machine().lower() in {"arm64", "aarch64"} else "-march=native")
+    preprocessor = ["-std=c++17","-O3",*local_flags,"-I",str(headers/"include"),
                     "-I",str(headers/"ggml/include"),"-I",str(headers/"vendor"),
-                    str(ROOT/"src/convert_unlock.cpp"),"-L",str(library),
-                    "-Wl,--disable-new-dtags",f"-Wl,-rpath,{search_path}",f"-Wl,-rpath-link,{search_path}",
-                    "-lllama","-lggml","-lggml-base",*cuda_runtime,
-                    "-o",str(binary)],check=True)
+                    str(ROOT/"src/convert_unlock.cpp")]
+    command = ["g++",*preprocessor,"-L",str(library),
+               "-Wl,--disable-new-dtags",f"-Wl,-rpath,{search_path}",f"-Wl,-rpath-link,{search_path}",
+               "-lllama","-lggml","-lggml-base",*cuda_runtime,"-o",str(binary)]
+    if args.reuse_build:
+        if cuda_runtime or any(library.glob("libggml-cuda.so*")) or any(library.glob("libggml-vulkan.so*")):
+            parser.error("--reuse-build does not accept CUDA or Vulkan libraries")
+        from photon_build_cache import build_cached
+        try:
+            rebuilt = build_cached(command,preprocessor,library,binary,force=args.force)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            parser.error(f"could not verify portable build inputs: {error}")
+        print("Compiled worker." if rebuilt else "Verified cached worker.")
+    else:
+        subprocess.run(command,check=True)
 
 
 if __name__=="__main__":

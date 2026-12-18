@@ -1,6 +1,7 @@
 #include "gguf.h"
 #include "ggml-backend.h"
 #include "llama.h"
+#include "photon_grammar_fsm.h"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -74,6 +76,31 @@ static int argument(const char * value, int min, int max) {
     require(value[consumed] == '\0' && number >= min && number <= max,
             "integer argument outside the supported range");
     return number;
+}
+
+static std::vector<ggml_backend_dev_t> cuda_devices() {
+    std::vector<ggml_backend_dev_t> devices;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        const auto device = ggml_backend_dev_get(i);
+        if (std::string(ggml_backend_dev_name(device)).rfind("CUDA", 0) == 0) {
+            devices.push_back(device);
+        }
+    }
+    return devices;
+}
+
+static std::vector<ggml_backend_dev_t> projection_gpu_devices(bool allow_any_gpu) {
+    auto devices = cuda_devices();
+    if (devices.empty() && allow_any_gpu) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            const auto device = ggml_backend_dev_get(i);
+            const auto type = ggml_backend_dev_type(device);
+            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                devices.push_back(device);
+            }
+        }
+    }
+    return devices;
 }
 
 // Read only the GGUF directory. Each embedding row is read on demand from the
@@ -157,6 +184,7 @@ public:
             if (encoded_scratch.size() < row_bytes) {
                 encoded_scratch.resize(row_bytes);
             }
+            file.clear();
             file.seekg(static_cast<std::streamoff>(pos));
             require(bool(file.read(encoded_scratch.data(), row_bytes)), "could not read token embedding");
             src = encoded_scratch.data();
@@ -210,6 +238,7 @@ public:
                     "invalid source token normalization");
             const auto type = gguf_get_tensor_type(header.get(), norm);
             std::vector<char> data(ggml_row_size(type, width));
+            file.clear();
             file.seekg(gguf_get_data_offset(header.get()) + gguf_get_tensor_offset(header.get(), norm));
             require(bool(file.read(data.data(), data.size())), "could not read source token normalization");
             embedding_norm.resize(width);
@@ -284,7 +313,14 @@ public:
         result.reserve(count);
         for (int i = 0; i < count; ++i) {
             const float * row = out_flat.data() + static_cast<size_t>(i) * out_rows;
-            result.emplace_back(row, row + vocabulary);
+            std::vector<float> logits_row(row, row + vocabulary);
+            if (out_logit_softcap > 0.0f) {
+                const float cap = out_logit_softcap;
+                for (float & v : logits_row) {
+                    v = std::tanh(v / cap) * cap;
+                }
+            }
+            result.push_back(std::move(logits_row));
         }
         return result;
     }
@@ -293,6 +329,9 @@ public:
     int width = 0;
     bool token_conditioned = false;
     bool prefer_gpu_projection = false;
+    int preferred_main_gpu = 0;
+    bool prefer_any_gpu = false;
+    std::string mtp_projection_device;
     json identity;
 
 private:
@@ -303,6 +342,18 @@ private:
         std::unique_ptr<gguf_context, decltype(&gguf_free)> header(
             gguf_init_from_file(path.u8string().c_str(), {true, nullptr}), gguf_free);
         require(bool(header), "could not read GGUF metadata for MTP output projection");
+        float local_softcap = 0.0f;
+        const auto arch_key = gguf_find_key(header.get(), "general.architecture");
+        if (arch_key >= 0 && gguf_get_kv_type(header.get(), arch_key) == GGUF_TYPE_STRING) {
+            const std::string arch = gguf_get_val_str(header.get(), arch_key);
+            const auto softcap_key = gguf_find_key(header.get(), (arch + ".final_logit_softcapping").c_str());
+            if (softcap_key >= 0 && gguf_get_kv_type(header.get(), softcap_key) == GGUF_TYPE_FLOAT32) {
+                const float cap = gguf_get_val_f32(header.get(), softcap_key);
+                if (std::isfinite(cap) && cap > 0.0f) {
+                    local_softcap = cap;
+                }
+            }
+        }
         int64_t index = gguf_find_tensor(header.get(), "output.weight");
         if (index < 0) {
             index = gguf_find_tensor(header.get(), "token_embd.weight");
@@ -312,10 +363,10 @@ private:
         require(shape[0] == width && shape[1] > 0 && shape[2] == 1 && shape[3] == 1,
                 "unsupported output projection shape");
         const ggml_type w_type = gguf_get_tensor_type(header.get(), index);
-        out_rows = shape[1];
+        const int64_t local_rows = shape[1];
         const size_t data_offset = gguf_get_data_offset(header.get());
         const size_t w_offset = data_offset + gguf_get_tensor_offset(header.get(), index);
-        const size_t w_bytes = ggml_row_size(w_type, width) * static_cast<size_t>(out_rows);
+        const size_t w_bytes = ggml_row_size(w_type, width) * static_cast<size_t>(local_rows);
         const auto file_size = fs::file_size(path);
         require(w_offset <= file_size && w_bytes <= file_size - w_offset,
                 "output projection tensor extends beyond GGUF");
@@ -326,44 +377,82 @@ private:
         ggml_type bias_type = GGML_TYPE_F32;
         if (bias_index >= 0) {
             const auto * bshape = gguf_get_tensor_ne(header.get(), bias_index);
-            require(bshape[0] == out_rows && bshape[1] == 1 && bshape[2] == 1 && bshape[3] == 1,
+            require(bshape[0] == local_rows && bshape[1] == 1 && bshape[2] == 1 && bshape[3] == 1,
                     "unsupported output.bias shape");
             bias_type = gguf_get_tensor_type(header.get(), bias_index);
             bias_offset = data_offset + gguf_get_tensor_offset(header.get(), bias_index);
-            bias_bytes = ggml_row_size(bias_type, out_rows);
+            bias_bytes = ggml_row_size(bias_type, local_rows);
             require(bias_offset <= file_size && bias_bytes <= file_size - bias_offset,
                     "output bias tensor extends beyond GGUF");
         }
 
+        ggml_backend_t local_backend = nullptr;
+        ggml_backend_set_n_threads_t local_set_n_threads = nullptr;
+        ggml_gallocr_t local_galloc = nullptr;
+        ggml_context * local_ctx = nullptr;
+        ggml_backend_buffer_t local_buffer = nullptr;
+        ggml_tensor * local_weight = nullptr;
+        ggml_tensor * local_bias = nullptr;
+        struct OutputProjectionGuard {
+            ggml_backend_t & backend;
+            ggml_gallocr_t & galloc;
+            ggml_context *& ctx;
+            ggml_backend_buffer_t & buffer;
+            bool committed = false;
+            ~OutputProjectionGuard() {
+                if (!committed) {
+                    if (galloc) ggml_gallocr_free(galloc);
+                    if (buffer) ggml_backend_buffer_free(buffer);
+                    if (ctx) ggml_free(ctx);
+                    if (backend) ggml_backend_free(backend);
+                }
+            }
+        } guard{local_backend, local_galloc, local_ctx, local_buffer};
+
         ggml_backend_dev_t dev = nullptr;
+        bool fell_back_to_cpu = false;
         if (prefer_gpu) {
-            dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-            if (dev != nullptr) {
-                out_backend = ggml_backend_dev_init(dev, nullptr);
+            const auto gpu_devs = projection_gpu_devices(prefer_any_gpu || any_gpu);
+            if (!gpu_devs.empty()) {
+                const size_t idx = (preferred_main_gpu >= 0 &&
+                                    static_cast<size_t>(preferred_main_gpu) < gpu_devs.size())
+                    ? static_cast<size_t>(preferred_main_gpu)
+                    : 0;
+                dev = gpu_devs[idx];
+                local_backend = ggml_backend_dev_init(dev, nullptr);
+            }
+            if (local_backend == nullptr) {
+                fell_back_to_cpu = true;
             }
         }
-        if (out_backend == nullptr) {
+        if (local_backend == nullptr) {
             dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             require(dev != nullptr, "CPU ggml backend unavailable for MTP output projection");
-            out_backend = ggml_backend_dev_init(dev, nullptr);
-            require(out_backend != nullptr, "could not initialize CPU ggml backend for MTP");
+            local_backend = ggml_backend_dev_init(dev, nullptr);
+            require(local_backend != nullptr, "could not initialize CPU ggml backend for MTP");
+            if (fell_back_to_cpu) {
+                std::cerr << "PHOTON warning: MTP output projection falling back to CPU"
+                          << " (preferred main_gpu=" << preferred_main_gpu << ")\n";
+            }
         }
+        const char * dev_name = ggml_backend_dev_name(dev);
+        std::string local_device_name = dev_name ? std::string(dev_name) : std::string("CPU");
         if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
-            out_set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
+            local_set_n_threads = reinterpret_cast<ggml_backend_set_n_threads_t>(
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads"));
         }
-        out_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(out_backend));
-        require(out_galloc != nullptr, "could not initialize MTP graph allocator");
+        local_galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(local_backend));
+        require(local_galloc != nullptr, "could not initialize MTP graph allocator");
 
         ggml_init_params wparams{ggml_tensor_overhead() * 4, nullptr, true};
-        out_ctx = ggml_init(wparams);
-        require(out_ctx != nullptr, "could not initialize MTP weight context");
-        out_weight = ggml_new_tensor_2d(out_ctx, w_type, width, out_rows);
+        local_ctx = ggml_init(wparams);
+        require(local_ctx != nullptr, "could not initialize MTP weight context");
+        local_weight = ggml_new_tensor_2d(local_ctx, w_type, width, local_rows);
         if (bias_index >= 0) {
-            out_bias = ggml_new_tensor_1d(out_ctx, bias_type, out_rows);
+            local_bias = ggml_new_tensor_1d(local_ctx, bias_type, local_rows);
         }
-        out_buffer = ggml_backend_alloc_ctx_tensors(out_ctx, out_backend);
-        require(out_buffer != nullptr, "could not allocate MTP output projection weights");
+        local_buffer = ggml_backend_alloc_ctx_tensors(local_ctx, local_backend);
+        require(local_buffer != nullptr, "could not allocate MTP output projection weights");
 
         const auto load_tensor = [&](ggml_tensor * tensor, size_t file_offset, size_t total_bytes) {
             file.clear();
@@ -379,10 +468,22 @@ private:
                 copied += step_bytes;
             }
         };
-        load_tensor(out_weight, w_offset, w_bytes);
-        if (out_bias) {
-            load_tensor(out_bias, bias_offset, bias_bytes);
+        load_tensor(local_weight, w_offset, w_bytes);
+        if (local_bias) {
+            load_tensor(local_bias, bias_offset, bias_bytes);
         }
+
+        out_backend = local_backend;
+        out_set_n_threads = local_set_n_threads;
+        out_galloc = local_galloc;
+        out_ctx = local_ctx;
+        out_buffer = local_buffer;
+        out_weight = local_weight;
+        out_bias = local_bias;
+        out_rows = local_rows;
+        out_logit_softcap = local_softcap;
+        mtp_projection_device = std::move(local_device_name);
+        guard.committed = true;
     }
 
     bool inkling_input = false;
@@ -406,6 +507,7 @@ private:
     ggml_tensor * out_weight = nullptr;
     ggml_tensor * out_bias = nullptr;
     int64_t out_rows = 0;
+    float out_logit_softcap = 0.0f;
     int out_threads = 0;
     std::vector<uint8_t> out_graph_meta;
     ggml_context * out_graph_ctx = nullptr;
@@ -426,17 +528,6 @@ struct GpuOptions {
     bool tensor_split_set = false;
     std::vector<float> tensor_split;
 };
-
-static std::vector<ggml_backend_dev_t> cuda_devices() {
-    std::vector<ggml_backend_dev_t> devices;
-    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-        const auto device = ggml_backend_dev_get(i);
-        if (std::string(ggml_backend_dev_name(device)).rfind("CUDA", 0) == 0) {
-            devices.push_back(device);
-        }
-    }
-    return devices;
-}
 
 struct ModelLayout {
     int physical_layers = 0;
@@ -794,9 +885,14 @@ public:
     }
 
     void step(const std::vector<float> & state) {
-        require(static_cast<int>(state.size()) == width, "latent width mismatch");
+        require(state.size() == static_cast<size_t>(width), "latent width mismatch");
+        step_latent_row(state.data());
+    }
+
+    void step_latent_row(const float * state) {
+        require(state != nullptr, "null latent row");
         llama_batch_ext_clear(batch.get());
-        const llama_embd embedding{state.data(), 1, state.size()};
+        const llama_embd embedding{state, 1, static_cast<size_t>(width)};
         attach(llama_batch_ext_add_embd(batch.get(), 0, embedding));
         evaluate(0);
     }
@@ -816,7 +912,24 @@ public:
     }
 
     void prefill_latents(const std::vector<std::vector<float>> & states, bool final_batch, bool return_hidden = true) {
-        const int count = static_cast<int>(states.size());
+        require(states.size() <= static_cast<size_t>(INT32_MAX), "oversized latent batch");
+        prefill_latent_view(static_cast<int>(states.size()), final_batch, return_hidden, [&](int i) {
+            const auto & state = states[i];
+            require(state.size() == static_cast<size_t>(width), "latent width mismatch");
+            return state.data();
+        });
+    }
+
+    void prefill_latents_flat(const std::vector<float> & arena, int count, bool final_batch, bool return_hidden) {
+        require(count > 0 && arena.size() == static_cast<size_t>(count) * width,
+                "flat latent batch size mismatch");
+        prefill_latent_view(count, final_batch, return_hidden, [&](int i) {
+            return arena.data() + static_cast<size_t>(i) * width;
+        });
+    }
+
+    template<typename Row>
+    void prefill_latent_view(int count, bool final_batch, bool return_hidden, Row row) {
         require(count > 0, "empty latent prefill batch");
         const bool single_output_tail = final_batch && (!fast_prefill || (return_hidden && !use_projected_hidden));
         const int batched = count - static_cast<int>(single_output_tail);
@@ -827,9 +940,8 @@ public:
             llama_set_embeddings(ctx.get(), is_last_chunk && return_hidden && !use_projected_hidden);
             llama_batch_ext_clear(batch.get());
             for (int i = 0; i < length; ++i) {
-                const auto & state = states[start + i];
-                require(static_cast<int>(state.size()) == width, "latent width mismatch");
-                attach(llama_batch_ext_add_embd(batch.get(), 0, {state.data(), 1, state.size()}));
+                const float * state = row(start + i);
+                attach(llama_batch_ext_add_embd(batch.get(), 0, {state, 1, static_cast<size_t>(width)}));
             }
             evaluate(length - 1);
         }
@@ -837,7 +949,7 @@ public:
         capture_projected_hidden = use_projected_hidden && return_hidden;
         llama_set_embeddings(ctx.get(), return_hidden && !use_projected_hidden);
         if (single_output_tail) {
-            step(states.back());
+            step_latent_row(row(count - 1));
         }
     }
 
@@ -877,6 +989,27 @@ public:
                 logits[allowed[i]] = scores[i];
             }
         }
+        if (sampler) {
+            return llama_sampler_sample(sampler, ctx.get(), output_index);
+        }
+        const auto * best = std::max_element(logits, logits + vocabulary);
+        require(std::isfinite(*best), "model returned a non-finite logit");
+        return static_cast<llama_token>(best - logits);
+    }
+
+    llama_token sample_masked(llama_sampler * sampler, int vocabulary,
+                              const CompiledBitmaskFSM & fsm,
+                              const FSMStateSnapshot & state,
+                              std::vector<uint64_t> & mask_scratch,
+                              int output_index = -1) {
+        const int32_t forced = fsm.forced_token(state);
+        if (forced >= 0 && forced < vocabulary) {
+            return static_cast<llama_token>(forced);
+        }
+        float * logits = llama_get_logits_ith(ctx.get(), output_index);
+        require(logits != nullptr, "runtime did not return logits");
+        const uint64_t * mask = fsm.active_bitmask(state, mask_scratch);
+        apply_bitmask_avx512(logits, mask, std::min(vocabulary, fsm.vocab_size()));
         if (sampler) {
             return llama_sampler_sample(sampler, ctx.get(), output_index);
         }
@@ -995,8 +1128,8 @@ struct RenderedUserSpan {
 class PromptRecall {
 public:
     PromptRecall(const llama_vocab * vocab, const std::vector<llama_token> & prompt, int limit,
-                 RenderedUserSpan rendered = {})
-        : vocab(vocab), prompt(prompt), limit(limit), rendered(rendered) {
+                 RenderedUserSpan rendered = {}, bool hybrid = false)
+        : vocab(vocab), prompt(prompt), limit(limit), rendered(rendered), hybrid(hybrid) {
         if (limit == 0) {
             return;
         }
@@ -1353,6 +1486,11 @@ public:
     // Record-oriented input needs the label and the value, which can be
     // separated by more than half a window. Score complete lines against the
     // final user paragraph and allow multiple records within a finite budget.
+    json hybrid_audit() const {
+        return {{"rank_calls",hybrid_calls},{"scored_records",hybrid_scores.size()},
+                {"budget_fallback",hybrid_budget_fallback}};
+    }
+
     std::vector<llama_token> retrieve_records(int old_end) {
         auto original = retrieve_records(old_end, false);
         if (std::none_of(records.begin(), records.end(), [old_end](const Record & record) {
@@ -1408,31 +1546,97 @@ public:
                 break;
             }
         }
-        const bool focused_reference = std::count_if(records.begin(), records.end(), [&](const Record & record) {
-            return record.has_reference && record.end <= bridge && !excluded(record) && record.terms;
-        }) >= 2;
-        for (int slot = 0; slot < 3; ++slot) {
-            double best = 0;
-            size_t found = records.size();
+        if (hybrid_scores.empty()) {
+            const bool focused_reference = std::count_if(records.begin(), records.end(), [&](const Record & record) {
+                return record.has_reference && record.end <= bridge && !excluded(record) && record.terms;
+            }) >= 2;
+            for (int slot = 0; slot < 3; ++slot) {
+                double best = 0;
+                size_t found = records.size();
+                for (size_t i = 0; i < records.size(); ++i) {
+                    const auto & record = records[i];
+                    if (record.end > bridge || record.end - record.start > remaining || excluded(record) ||
+                        (focused_reference && !record.has_reference) ||
+                        std::find(selected.begin(), selected.end(), i) != selected.end()) continue;
+                    const uint32_t new_terms = record.terms & ~covered;
+                    if (!new_terms) continue;
+                    const double value = (record.phrase_score + record_score(record.terms) +
+                                          record_score(new_terms)) * (record.has_reference ? 2 : 1);
+                    if (value > best) {
+                        best = value;
+                        found = i;
+                    }
+                }
+                if (found == records.size()) break;
+                const auto & record = records[found];
+                covered |= record.terms;
+                remaining -= record.end - record.start;
+                selected.push_back(found);
+            }
+        } else {
+            ++hybrid_calls;
+            // #60: coverage + BM25/byte trigrams/RRF under the existing 4× bound.
+            const bool focused_reference = std::count_if(records.begin(), records.end(), [&](const Record & rec) {
+                const auto i = &rec - records.data();
+                return rec.has_reference && rec.end <= bridge && !excluded(rec) &&
+                       (rec.terms || hybrid_scores[i].trigram >= 0.15);
+            }) >= 2;
+            const auto gain = [&](size_t i, uint32_t mask) {
+                const auto & rec = records[i];
+                const auto & mix = hybrid_scores[i];
+                const auto fresh = rec.terms & ~mask;
+                const auto trigram_min = (!mask || fresh) ? 0.15 : 0.25;
+                if (!fresh && mix.trigram < trigram_min) return 0.0;
+                const double score = rec.phrase_score + record_score(rec.terms) + record_score(fresh)
+                    + 0.65 * mix.bm25 + 3.0 * mix.trigram + 12.0 * mix.rrf;
+                return score * (rec.has_reference ? 2.0 : 1.0);
+            };
+            const auto allowed = [&](size_t i, int available, const std::vector<size_t> & used) {
+                const auto & rec = records[i];
+                return rec.end <= bridge && rec.end - rec.start <= available && !excluded(rec)
+                    && (!focused_reference || rec.has_reference)
+                    && std::find(used.begin(), used.end(), i) == used.end();
+            };
+            std::vector<size_t> greedy;
+            int available = remaining;
+            double utility = 0.0;
+            for (int slot = 0; slot < 3; ++slot) {
+                size_t best = records.size();
+                double best_density = 0.0, best_gain = 0.0;
+                for (size_t i = 0; i < records.size(); ++i) {
+                    if (!allowed(i, available, greedy)) continue;
+                    const auto g = gain(i, covered);
+                    if (g <= 0.0) continue;
+                    const auto density = g / (records[i].end - records[i].start);
+                    if (density > best_density + 1e-12 ||
+                            (std::abs(density - best_density) <= 1e-12 && g > best_gain)) {
+                        best = i;
+                        best_density = density;
+                        best_gain = g;
+                    }
+                }
+                if (best == records.size()) break;
+                utility += best_gain;
+                greedy.push_back(best);
+                available -= records[best].end - records[best].start;
+                covered |= records[best].terms;
+            }
+            size_t single = records.size();
+            double single_gain = utility + 1e-12;
             for (size_t i = 0; i < records.size(); ++i) {
-                const auto & record = records[i];
-                if (record.end > bridge || record.end - record.start > remaining || excluded(record) ||
-                    (focused_reference && !record.has_reference) ||
-                    std::find(selected.begin(), selected.end(), i) != selected.end()) continue;
-                const uint32_t new_terms = record.terms & ~covered;
-                if (!new_terms) continue;
-                const double value = (record.phrase_score + record_score(record.terms) +
-                                      record_score(new_terms)) * (record.has_reference ? 2 : 1);
-                if (value > best) {
-                    best = value;
-                    found = i;
+                if (allowed(i, remaining, selected)) {
+                    const double g = gain(i, 0);
+                    if (g > single_gain) {
+                        single_gain = g;
+                        single = i;
+                    }
                 }
             }
-            if (found == records.size()) break;
-            const auto & record = records[found];
-            covered |= record.terms;
-            remaining -= record.end - record.start;
-            selected.push_back(found);
+            if (single < records.size()) {
+                selected.push_back(single);
+            } else {
+                selected = std::move(greedy);
+            }
         }
         if (selected.size() < (s.kind == UserSpan::Kind::inkling ? 2u : 1u) &&
             std::none_of(records.begin(),records.end(),
@@ -1497,6 +1701,49 @@ private:
         bool suffix_excluded;
         bool has_reference;
     };
+
+    static std::vector<uint32_t> extract_char3_trigrams(std::string_view text) {
+        std::string norm;
+        norm.reserve(text.size());
+        for (unsigned char c : text) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+            norm += (c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : char(c);
+        }
+        std::vector<uint32_t> grams;
+        if (norm.size() < 3) return grams;
+        grams.reserve(norm.size() - 2);
+        for (size_t i = 0; i + 2 < norm.size(); ++i) {
+            const uint32_t g = (static_cast<uint32_t>(static_cast<unsigned char>(norm[i])) << 16) |
+                               (static_cast<uint32_t>(static_cast<unsigned char>(norm[i + 1])) << 8) |
+                               static_cast<uint32_t>(static_cast<unsigned char>(norm[i + 2]));
+            grams.push_back(g);
+        }
+        std::sort(grams.begin(), grams.end());
+        grams.erase(std::unique(grams.begin(), grams.end()), grams.end());
+        return grams;
+    }
+
+    static double char3_similarity(const std::vector<uint32_t> & a, const std::vector<uint32_t> & b) {
+        if (a.empty() || b.empty()) return 0.0;
+        size_t i = 0, j = 0, inter = 0;
+        while (i < a.size() && j < b.size()) {
+            if (a[i] == b[j]) {
+                ++inter;
+                ++i;
+                ++j;
+            } else if (a[i] < b[j]) {
+                ++i;
+            } else {
+                ++j;
+            }
+        }
+        if (inter == 0) return 0.0;
+        const double uni = static_cast<double>(a.size() + b.size() - inter);
+        const double jaccard = static_cast<double>(inter) / uni;
+        const double cosine = static_cast<double>(inter) /
+                              std::sqrt(static_cast<double>(a.size()) * static_cast<double>(b.size()));
+        return 0.5 * (jaccard + cosine);
+    }
 
     static std::string ascii_lower(std::string_view text) {
         std::string out;
@@ -1842,6 +2089,7 @@ private:
     void build_records(int begin, int end) {
         record_prompt_end = end;
         records.clear();
+        hybrid_scores.clear();
         // Cache token pieces once, including newlines. Never re-tokenize
         // normalized text as evidence.
         std::unordered_map<llama_token,std::string> cache;
@@ -1970,6 +2218,16 @@ private:
                 }
             }
         }
+        // Bound the optional query×record scoring. Large inputs fall back to the
+        // original search, with an explicit receipt rather than a false hit.
+        constexpr size_t max_units = 4 * 1024 * 1024;
+        const auto query_grams = hybrid ? extract_char3_trigrams(query_text) : std::vector<uint32_t>{};
+        const bool score_hybrid = hybrid && (query_grams.empty() ||
+            candidates.size() <= max_units / query_grams.size()) && candidates.size() <= 16384;
+        hybrid_budget_fallback = hybrid && !score_hybrid;
+        std::vector<std::array<int, 32>> cand_tfs;
+        std::array<int, 32> doc_freq{};
+        double total_doc_len = 0.0;
         for (const auto & line : candidates) {
             const auto [a,b] = line;
             if (b > query_start || b-a < 3 || b-a > max_rec ||
@@ -1978,9 +2236,13 @@ private:
                 })) continue;
             uint32_t terms = 0;
             double score = 0;
+            std::array<int, 32> tf{};
             for (int i=a; i<b; ++i) {
                 const int k = index.at(prompt[i]);
-                if (k >= 0) terms |= uint32_t{1} << k;
+                if (k >= 0) {
+                    terms |= uint32_t{1} << k;
+                    if (score_hybrid && tf[k]++ == 0) ++doc_freq[k];
+                }
                 if (i > a) {
                     const auto p = phrase_weights.find(join(prompt[i-1], prompt[i]));
                     if (p != phrase_weights.end()) score += p->second;
@@ -1989,9 +2251,14 @@ private:
             bool excluded = false;
             bool suffix_excluded = false;
             bool has_reference = false;
-            if (!labels.empty() || !references.empty()) {
+            if (!labels.empty() || !references.empty() || score_hybrid) {
                 std::string raw;
                 for (int i = a; i < b; ++i) raw += cache.at(prompt[i]);
+                if (score_hybrid) {
+                    total_doc_len += b - a;
+                    cand_tfs.push_back(tf);
+                    hybrid_scores.push_back({0.0,char3_similarity(query_grams, extract_char3_trigrams(raw)),0.0});
+                }
                 if (!labels.empty()) {
                     const auto heading = record_heading(raw);
                     const auto normalized = ascii_lower(trim_spaces(heading));
@@ -2021,6 +2288,32 @@ private:
             }
             records.push_back({a,b,terms,score,excluded,suffix_excluded,has_reference});
         }
+        if (hybrid_scores.empty()) return;
+        const double docs = records.size();
+        const double avgdl = std::max(1.0, total_doc_len / docs);
+        constexpr double k1 = 1.2, b = 0.75, rrf_k = 60;
+        for (size_t r = 0; r < records.size(); ++r) {
+            const auto & rec = records[r];
+            for (size_t t = 0; t < query.size(); ++t) {
+                const int freq = cand_tfs[r][t];
+                if (freq <= 0) continue;
+                const double idf = std::log1p((docs - doc_freq[t] + 0.5) / (doc_freq[t] + 0.5));
+                hybrid_scores[r].bm25 += idf * (freq * (k1 + 1.0)) /
+                    (freq + k1 * (1.0 - b + b * ((rec.end - rec.start) / avgdl)));
+            }
+        }
+        std::vector<size_t> order(records.size());
+        const auto channel = [&](const auto & score) {
+            std::iota(order.begin(), order.end(), 0);
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return score(a) > score(b);
+            });
+            for (size_t rank = 0; rank < order.size() && score(order[rank]) > 0; ++rank)
+                hybrid_scores[order[rank]].rrf += 1.0 / (rrf_k + rank + 1);
+        };
+        channel([&](size_t i) { return hybrid_scores[i].bm25; });
+        channel([&](size_t i) { return hybrid_scores[i].trigram; });
+        channel([&](size_t i) { return records[i].phrase_score + record_score(records[i].terms); });
     }
 
     static bool word_char(unsigned char c) {
@@ -2054,6 +2347,10 @@ private:
     const std::vector<llama_token> & prompt;
     int limit;
     RenderedUserSpan rendered;
+    struct HybridScore { double bm25, trigram, rrf; };
+    bool hybrid = false, hybrid_budget_fallback = false;
+    size_t hybrid_calls = 0;
+    std::vector<HybridScore> hybrid_scores;
     mutable bool span_ready = false;
     mutable UserSpan user_span;
     int archive_end = 0;
@@ -2126,6 +2423,7 @@ struct SamplingParams {
     float temperature = 0.0f;
     float top_p = 1.0f;
     uint32_t seed = 0;
+    bool partial_top_p = false;
 };
 
 static json full_context(llama_model * model, const std::vector<llama_token> & prompt,
@@ -2221,6 +2519,7 @@ static json full_context(llama_model * model, const std::vector<llama_token> & p
         }
         commit(prefix.sample(*target, sampler, vocabulary));
     }
+    // Preserve existing position/KV telemetry: the final sampled token is evaluated.
     if (!stopped && !tokens.empty() && target->position < static_cast<llama_pos>(prompt.size()) + room) {
         target->step(tokens.back());
     }
@@ -2296,6 +2595,7 @@ static json recgen(Weights & weights, llama_model * model, const std::vector<lla
         }
     }
     start_chunk();
+    // Preserve the established RecGen contract: each following tail state is hidden-derived.
     for (size_t i = complete * chunk; i < prompt.size(); ++i) {
         states.push_back(local.position == 0 ? weights.embedding(prompt[i]) : local.hidden());
         local.step(prompt[i]);
@@ -2411,6 +2711,8 @@ public:
                                                   manifest.at("format") == portable_format),
           model(load_checked(options)) {
         weights.prefer_gpu_projection = options.gpu;
+        weights.preferred_main_gpu = options.main_gpu;
+        weights.prefer_any_gpu = any_gpu;
         const auto & version = manifest.at("format");
         if (version == hiergen_format || version == portable_format ||
             version == retrofit_format || version == retrofit_pooling_format ||
@@ -2427,6 +2729,7 @@ public:
 
     bool portable_mode() const { return manifest.at("format") == portable_format; }
     bool supports_compact_kv() const { return static_cast<bool>(learned); }
+    bool supports_partial_top_p() const { return learned && learned->has_mtp(); }
     bool supports_header_first() const {
         return portable_mode() && learned && learned->has_learned_converter();
     }
@@ -2436,12 +2739,13 @@ public:
                   const TokenObserver & observe = {}, ResponseStarts starts = {},
                   SamplingParams sampling = {}, RenderedUserSpan rendered = {},
                   bool header_first = false, int inkling_header_begin = -1, bool compact_kv = false,
-                  bool fast_prefill = false, float teal_tau = -1.0f) {
+                  bool fast_prefill = false, float teal_tau = -1.0f,
+                  const CompiledBitmaskFSM * grammar = nullptr, int coarse_prefill_batch = 0, bool greedy_suffix_draft = false, bool defer_coarse = false, bool hybrid_recall = false, bool flat_latent_prefix = false, bool mtp_second_sibling = false) {
         if (learned) {
             if (teal_tau >= 0) learned->set_diagnostic_tau(teal_tau);
             else if (learned->dynamic_sparsity_enabled()) learned->disable_dynamic_sparsity();
             auto generated = hiergen(*learned, weights, model.get(), prompt, budget, threads, sampler, boundary,
-                           observe, std::move(starts), nullptr, sampling, rendered, header_first, inkling_header_begin, true, compact_kv, fast_prefill);
+                           observe, std::move(starts), nullptr, sampling, rendered, header_first, inkling_header_begin, true, compact_kv, fast_prefill, grammar, coarse_prefill_batch, greedy_suffix_draft, defer_coarse, hybrid_recall, flat_latent_prefix, mtp_second_sibling);
             if (teal_tau >= 0) generated["teal"] = learned->sparse_observations();
             return generated;
         }
@@ -2910,6 +3214,55 @@ private:
     bool cancelled = false;
 };
 
+// Experimental finite token-sequence constraint. Limit per-request allocation and do
+// not silently interpret a template's control token as part of the answer language.
+static std::unique_ptr<CompiledBitmaskFSM> compile_token_grammar(const json & sequences,
+                                                                const llama_vocab * vocab,
+                                                                int budget) {
+    require(sequences.is_array() && !sequences.empty() && sequences.size() <= 16,
+            "grammar requires 1 to 16 token sequences");
+    const auto n_vocab = llama_vocab_n_tokens(vocab);
+    require(n_vocab > 0 && n_vocab <= 1048576, "unsupported vocabulary size for token grammar");
+    std::vector<std::unordered_map<int32_t,int32_t>> children(1);
+    std::vector<bool> terminal(1, false);
+    for (const auto & sequence : sequences) {
+        require(sequence.is_array() && !sequence.empty() &&
+                    sequence.size() <= std::min<size_t>(64, static_cast<size_t>(budget)),
+                "grammar sequence is empty, exceeds 64 tokens, or cannot fit generation budget");
+        int32_t node = 0;
+        for (const auto & token : sequence) {
+            require(!terminal[node], "grammar sequences must be prefix-free");
+            require(token.is_number_integer() && token >= 0 && token < n_vocab, "invalid grammar token ID");
+            const int32_t id = token.get<int32_t>();
+            require(!llama_vocab_is_control(vocab,id) && !llama_vocab_is_eog(vocab,id),
+                    "control and end-of-generation tokens are not grammar content");
+            const auto found = children[node].find(id);
+            if (found != children[node].end()) {
+                node = found->second;
+            } else {
+                const auto next = static_cast<int32_t>(children.size());
+                children[node].emplace(id,next);
+                children.emplace_back();
+                terminal.push_back(false);
+                node = next;
+            }
+        }
+        require(!terminal[node] && children[node].empty(), "grammar sequences must be unique and prefix-free");
+        terminal[node] = true;
+    }
+    require(children.size() * ((static_cast<size_t>(n_vocab)+63)/64) <= 8*1024*1024/sizeof(uint64_t),
+            "grammar dense mask exceeds 8 MiB");
+    auto fsm=std::make_unique<CompiledBitmaskFSM>(n_vocab,static_cast<int32_t>(children.size()));
+    for (size_t state=0;state<children.size();++state) {
+        if (terminal[state]) fsm->set_terminal_state(static_cast<int32_t>(state));
+        for (const auto & child: children[state]) {
+            fsm->add_ci_transition(static_cast<int32_t>(state),child.first,child.second);
+        }
+    }
+    fsm->compile();
+    return fsm;
+}
+
 static void worker(json config, int context, int threads, GpuOptions options, bool offline_probe = false) {
     if (offline_probe && options.gpu) {
         if (const char * layers = std::getenv("SHINO_PHOTON_PROBE_GPU_LAYERS")) {
@@ -2933,17 +3286,25 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
     const int context_limit = std::min(context, llama_model_n_ctx_train(runtime.get()));
     write_json({{"ready", true}, {"device", options.gpu ? (any_gpu ? "gpu" : "cuda") : "cpu"},
                 {"framed_tools", !portable}, {"header_first", runtime.supports_header_first()},
-                {"teal",runtime.supports_compact_kv()}, {"compact_kv", runtime.supports_compact_kv()}, {"fast_prefill", runtime.supports_compact_kv()}});
+                {"teal",runtime.supports_compact_kv()}, {"partial_top_p", portable && runtime.supports_partial_top_p()}, {"coarse_prefill_batch", portable && runtime.supports_compact_kv()}, {"greedy_suffix",portable && runtime.supports_partial_top_p()}, {"mtp_second_sibling",portable && runtime.supports_partial_top_p()}, {"defer_coarse", portable && runtime.supports_compact_kv()}, {"hybrid_recall", portable && runtime.supports_compact_kv()}, {"flat_latent_prefix", portable && runtime.supports_compact_kv()}, {"token_grammar", portable && runtime.supports_compact_kv()}, {"compact_kv", runtime.supports_compact_kv()}, {"fast_prefill", runtime.supports_compact_kv()}});
     std::string line;
     while (std::getline(std::cin, line)) {
         int budget;
         bool stream, framed, stop_at_text_end, reference, omit_initial_prefix, header_first, compact_kv, fast_prefill;
         int inkling_header_begin = -1;
         float teal_tau = -1.0f;
+        std::unique_ptr<CompiledBitmaskFSM> grammar;
         std::vector<llama_token> prompt;
         RenderedUserSpan rendered;
         ResponseStarts starts;
         float temperature, top_p;
+        bool partial_top_p = false;
+        int coarse_prefill_batch = 0;
+        bool greedy_suffix_draft = false;
+        bool defer_coarse = false;
+        bool hybrid_recall = false;
+        bool flat_latent_prefix = false;
+        bool mtp_second_sibling = false;
         uint32_t seed;
         try {
             const auto request = json::parse(line);
@@ -3014,6 +3375,15 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
             header_first = request.value("header_first", false);
             require(!header_first || runtime.supports_header_first(),
                     "header-first requires a portable bundle with a learned converter");
+            defer_coarse = request.value("defer_coarse",false);
+            require(!defer_coarse || (portable && runtime.supports_compact_kv() && !reference && !omit_initial_prefix),
+                    "deferred coarse context requires ordinary portable HierGen");
+            hybrid_recall = request.value("hybrid_recall", false);
+            require(!hybrid_recall || (portable && runtime.supports_compact_kv() && !reference && !omit_initial_prefix),
+                    "hybrid recall requires ordinary portable HierGen");
+            flat_latent_prefix = request.value("flat_latent_prefix", false);
+            require(!flat_latent_prefix || (portable && runtime.supports_compact_kv() && !reference && !omit_initial_prefix),
+                    "flat latent prefix requires ordinary portable HierGen");
             compact_kv = request.value("compact_kv", false);
             fast_prefill = request.value("fast_prefill", false);
             if (request.contains("teal_tau")) {
@@ -3025,6 +3395,13 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
             require(!(compact_kv || fast_prefill) ||
                     (runtime.supports_compact_kv() && !reference && !omit_initial_prefix),
                     "compact-kv and fast-prefill require the learned HierGen generation path");
+            if (request.contains("coarse_prefill_batch")) {
+                const auto & part = request.at("coarse_prefill_batch");
+                require(part.is_number_integer() && part >= 1 && part <= 128 && portable &&
+                        runtime.supports_compact_kv() && !reference && !omit_initial_prefix,
+                        "coarse_prefill_batch requires learned HierGen and must be in [1,128]");
+                coarse_prefill_batch = part.get<int>();
+            }
             framed = request.value("framed", false);
             stop_at_text_end = request.value("stop_at_text_end", !framed);
             temperature = request.at("temperature").get<float>();
@@ -3032,6 +3409,19 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
             seed = request.at("seed").get<uint32_t>();
             require(temperature >= 0 && temperature <= 2 &&
                         top_p > 0 && top_p <= 1, "invalid generation settings");
+            greedy_suffix_draft = request.value("greedy_suffix",false);
+            require(!greedy_suffix_draft || (portable && runtime.supports_partial_top_p() &&
+                    !reference && !omit_initial_prefix && !request.contains("grammar_token_sequences") && temperature == 0.0f),
+                    "suffix draft requires unconstrained greedy MTP");
+            mtp_second_sibling = request.value("mtp_second_sibling", false);
+            require(!mtp_second_sibling || (portable && runtime.supports_partial_top_p() &&
+                    !reference && !omit_initial_prefix && !request.contains("grammar_token_sequences") &&
+                    !greedy_suffix_draft && temperature > 0),
+                    "secondary sibling proposals require stochastic learned MTP");
+            partial_top_p = request.value("partial_top_p", false);
+            require(!partial_top_p || (portable && runtime.supports_partial_top_p() && !reference &&
+                                      !omit_initial_prefix && temperature > 0.0f && top_p < 1.0f),
+                    "partial top-p requires stochastic MTP and an active top-p cutoff");
             std::string text;
             if (portable && request.contains("messages")) {
                 const auto messages = request.at("messages");
@@ -3109,6 +3499,13 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                         "could not tokenize the Inkling response prefix");
                 starts.push_back(std::move(ids));
             }
+            if (request.contains("grammar_token_sequences")) {
+                require(portable && runtime.supports_compact_kv() && !reference &&
+                            !omit_initial_prefix && !header_first && !stream && starts.empty() &&
+                            temperature == 0.0f && budget > 0,
+                        "token grammar requires greedy learned HierGen without forced role prefixes");
+                grammar = compile_token_grammar(request.at("grammar_token_sequences"), vocab, budget);
+            }
         } catch (const std::exception &) {
             write_json({{"error", "Invalid generation settings or model context exceeded"}});
             continue;
@@ -3135,7 +3532,11 @@ static void worker(json config, int context, int threads, GpuOptions options, bo
                 : reference
                     ? full_context(runtime.get(), prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts))
                     : runtime.generate(prompt, budget, threads, sampler.get(), boundary, observe, std::move(starts),
-                                       SamplingParams{temperature, top_p, seed}, rendered, header_first, inkling_header_begin, compact_kv, fast_prefill, teal_tau);
+                                       SamplingParams{temperature, top_p, seed, partial_top_p}, rendered, header_first, inkling_header_begin, compact_kv, fast_prefill, teal_tau, grammar.get(), coarse_prefill_batch, greedy_suffix_draft, defer_coarse, hybrid_recall, flat_latent_prefix, mtp_second_sibling);
+            if (grammar) {
+                require(result.value("grammar_terminated", false),
+                        "generation stopped before the token grammar accepted the result");
+            }
             if (framed) {
                 result["text"] = detokenize(vocab, result.at("tokens").get<std::vector<llama_token>>(), true);
             }

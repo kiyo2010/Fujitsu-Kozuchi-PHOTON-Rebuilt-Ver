@@ -24,12 +24,13 @@ def write_gguf(writer):
 
 
 def make_synthetic_model(path, architecture="llama", tied_embeddings=False, context=512, seed=7,
-                         weight_std=0.05, ascii_output_bias=False):
+                         weight_std=0.05, ascii_output_bias=False, extra_vocab=0):
     builder = GGUFWriter(path, architecture)
     width = 32
     head = 16
     ffn = 64
     tokens = ["<unk>", "<s>", "</s>"] + [f"<0x{i:02X}>" for i in range(256)] + ["▁"]
+    tokens.extend(f"unused_vocab_{i:04d}" for i in range(extra_vocab))
     size = len(tokens)
     builder.add_context_length(context)
     builder.add_embedding_length(width)
@@ -43,7 +44,7 @@ def make_synthetic_model(path, architecture="llama", tied_embeddings=False, cont
     builder.add_tokenizer_model("llama")
     builder.add_token_list(tokens)
     builder.add_token_scores([0.0] * size)
-    builder.add_token_types([2, 3, 3] + [6] * 256 + [1])
+    builder.add_token_types([2, 3, 3] + [6] * 256 + [1] * (1 + extra_vocab))
     builder.add_unk_token_id(0)
     builder.add_bos_token_id(1)
     builder.add_eos_token_id(2)

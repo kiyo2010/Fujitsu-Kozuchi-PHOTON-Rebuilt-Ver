@@ -2,8 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+_CONFIG_CACHE_MAX_SIZE = 128
+_CONFIG_CACHE: dict[tuple[str, int, int, int, int, int], HPCConfig] = {}
+_CONFIG_CACHE_HITS = 0
+_CONFIG_CACHE_MISSES = 0
 
 
 @dataclass
@@ -42,27 +48,123 @@ class HPCConfig:
     param_low: float = 0.1
     param_high: float = 5.0
     seed: int = 0
+    # Optional R14 autotuner & cache settings (100% backward compatible defaults).
+    use_cache: bool = False
+    tuner_mode: str = "legacy"  # legacy | pareto_asha | golden_section
+    mock_noise: str = "legacy"  # legacy | splitmix64
+    objectives: tuple[str, ...] = ("residual",)
+    minimize_objectives: tuple[bool, ...] = (True,)
+    asha_rungs: tuple[int, ...] = (1, 3, 9)
+    enable_early_stop: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
 
 
-def load_config(path: Path | None = None, **overrides) -> HPCConfig:
-    data: dict = {}
+def _clone_config(cfg: HPCConfig) -> HPCConfig:
+    """Fast field-wise clone of HPCConfig avoiding copy.deepcopy overhead."""
+    g = cfg.guardrails
+    s = cfg.ssh
+    return HPCConfig(
+        backend=cfg.backend,
+        goal=cfg.goal,
+        max_agent_steps=cfg.max_agent_steps,
+        history_path=cfg.history_path,
+        param_low=cfg.param_low,
+        param_high=cfg.param_high,
+        seed=cfg.seed,
+        use_cache=cfg.use_cache,
+        tuner_mode=cfg.tuner_mode,
+        mock_noise=cfg.mock_noise,
+        objectives=cfg.objectives,
+        minimize_objectives=cfg.minimize_objectives,
+        asha_rungs=cfg.asha_rungs,
+        enable_early_stop=cfg.enable_early_stop,
+        guardrails=GuardrailConfig(
+            max_jobs=g.max_jobs,
+            max_concurrent_jobs=g.max_concurrent_jobs,
+            max_node_hours=g.max_node_hours,
+            max_walltime_minutes=g.max_walltime_minutes,
+            max_consecutive_failures=g.max_consecutive_failures,
+            dry_run=g.dry_run,
+            allowed_templates=g.allowed_templates,
+        ),
+        ssh=SSHConfig(
+            host=s.host,
+            user=s.user,
+            port=s.port,
+            identity_file=s.identity_file,
+            remote_workdir=s.remote_workdir,
+            module_load=s.module_load,
+            partition=s.partition,
+            account=s.account,
+            extra_sbatch=s.extra_sbatch,
+        ),
+    )
+
+
+def clear_config_cache() -> None:
+    """Clear the parsed configuration cache and reset counters."""
+    global _CONFIG_CACHE_HITS, _CONFIG_CACHE_MISSES
+    _CONFIG_CACHE.clear()
+    _CONFIG_CACHE_HITS = 0
+    _CONFIG_CACHE_MISSES = 0
+
+
+def get_config_cache_stats() -> dict[str, int]:
+    """Return cache hit/miss counts and current cached entry count."""
+    return {
+        "hits": _CONFIG_CACHE_HITS,
+        "misses": _CONFIG_CACHE_MISSES,
+        "size": len(_CONFIG_CACHE),
+    }
+
+
+def _load_parsed_config(path: Path) -> HPCConfig:
+    global _CONFIG_CACHE_HITS, _CONFIG_CACHE_MISSES
+    abs_path = os.path.abspath(os.fspath(path))
+    def fingerprint(st):
+        return (abs_path, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+    cache_key = fingerprint(os.stat(abs_path))
+    cached = _CONFIG_CACHE.get(cache_key)
+    if cached is not None:
+        _CONFIG_CACHE_HITS += 1
+        return cached
+
+    _CONFIG_CACHE_MISSES += 1
+    with path.open(encoding="utf-8") as stream:
+        opened = fingerprint(os.fstat(stream.fileno()))
+        text = stream.read()
+        closed = fingerprint(os.fstat(stream.fileno()))
+    if opened != closed or closed != fingerprint(os.stat(abs_path)):
+        raise ValueError("configuration changed while being read")
+    cache_key = closed
+    if path.suffix.lower() in {".yaml", ".yml"}:
+        try:
+            import yaml  # type: ignore
+        except ImportError as error:
+            raise SystemExit(
+                "PyYAML required for YAML configs; pip install pyyaml "
+                "or use JSON (.json)."
+            ) from error
+        data = yaml.safe_load(text) or {}
+    else:
+        data = json.loads(text)
+
+    parsed = _from_mapping(data)
+    if len(_CONFIG_CACHE) >= _CONFIG_CACHE_MAX_SIZE:
+        # Evict oldest inserted entry (dict preserves insertion order in Python 3.7+).
+        _CONFIG_CACHE.pop(next(iter(_CONFIG_CACHE)))
+    _CONFIG_CACHE[cache_key] = parsed
+    return parsed
+
+
+def load_config(path: Path | str | None = None, **overrides) -> HPCConfig:
     if path is not None:
-        text = path.read_text(encoding="utf-8")
-        if path.suffix.lower() in {".yaml", ".yml"}:
-            try:
-                import yaml  # type: ignore
-            except ImportError as error:
-                raise SystemExit(
-                    "PyYAML required for YAML configs; pip install pyyaml "
-                    "or use JSON (.json)."
-                ) from error
-            data = yaml.safe_load(text) or {}
-        else:
-            data = json.loads(text)
-    cfg = _from_mapping(data)
+        cfg = _clone_config(_load_parsed_config(Path(path)))
+    else:
+        cfg = _from_mapping({})
     for key, value in overrides.items():
         if value is None:
             continue
@@ -76,6 +178,13 @@ def load_config(path: Path | None = None, **overrides) -> HPCConfig:
 def _from_mapping(data: dict) -> HPCConfig:
     guard = data.get("guardrails", {}) or {}
     ssh = data.get("ssh", {}) or {}
+    objectives = tuple(str(o) for o in (data.get("objectives", ("residual",)) or ("residual",)))
+    raw_min = data.get("minimize_objectives")
+    if raw_min is None:
+        minimize_objectives = tuple(True for _ in objectives)
+    else:
+        minimize_objectives = tuple(bool(m) for m in raw_min)
+    asha_rungs = tuple(int(r) for r in (data.get("asha_rungs", (1, 3, 9)) or (1, 3, 9)))
     return HPCConfig(
         backend=str(data.get("backend", "mock")),
         goal=str(data.get("goal", "minimize toy residual")),
@@ -84,6 +193,13 @@ def _from_mapping(data: dict) -> HPCConfig:
         param_low=float(data.get("param_low", 0.1)),
         param_high=float(data.get("param_high", 5.0)),
         seed=int(data.get("seed", 0)),
+        use_cache=bool(data.get("use_cache", False)),
+        tuner_mode=str(data.get("tuner_mode", "legacy")),
+        mock_noise=str(data.get("mock_noise", "legacy")),
+        objectives=objectives,
+        minimize_objectives=minimize_objectives,
+        asha_rungs=asha_rungs,
+        enable_early_stop=bool(data.get("enable_early_stop", False)),
         guardrails=GuardrailConfig(
             max_jobs=int(guard.get("max_jobs", 20)),
             max_concurrent_jobs=int(guard.get("max_concurrent_jobs", 2)),

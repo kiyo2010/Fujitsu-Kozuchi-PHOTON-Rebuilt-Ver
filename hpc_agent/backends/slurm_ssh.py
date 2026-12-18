@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import time
+from uuid import uuid4
 from pathlib import Path, PurePosixPath
 
 from hpc_agent.backends.base import Backend, JobHandle, JobResult, JobSpec, JobState
@@ -79,7 +80,11 @@ class SlurmSSHBackend(Backend):
 
     def submit(self, spec: JobSpec) -> JobHandle:
         script = self.render_sbatch(spec)
-        local = self.staging / f"{spec.name}-{int(time.time())}.sbatch"
+        if self.dry_run:
+            name = re.sub(r"[^A-Za-z0-9_.-]+", "_", spec.name).strip("_.")[:60] or "job"
+            local = self.staging / f"{name}-{uuid4().hex}.sbatch"
+        else:
+            local = self.staging / f"{spec.name}-{int(time.time())}.sbatch"
         local.write_text(script, encoding="utf-8")
         if self.dry_run:
             handle = JobHandle(

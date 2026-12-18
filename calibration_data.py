@@ -16,11 +16,16 @@ class TorchBackendUnavailable(ValueError):
 
 def examples(file):
     rows = []
-    for line in file.read_text(encoding="utf-8").splitlines():
-        example = json.loads(line)
-        if not all(isinstance(example[k], str) and example[k] for k in ("prompt", "response")):
-            raise ValueError(f"{file} requires nonempty prompt and response strings")
-        rows.append({key: example[key] for key in ("prompt", "response")})
+    with file.open(encoding="utf-8") as stream:
+        for n, line in enumerate(stream, start=1):
+            try:
+                example = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(f"{file}:{n}: invalid JSON") from error
+            if not isinstance(example, dict) or not all(
+                    isinstance(example.get(k), str) and example[k] for k in ("prompt", "response")):
+                raise ValueError(f"{file}:{n} requires nonempty prompt and response strings")
+            rows.append({key: example[key] for key in ("prompt", "response")})
     if not rows:
         raise ValueError(f"{file} contains no examples")
     return rows
@@ -33,36 +38,58 @@ class TokenizerSession:
         self.worker = Path(worker).resolve()
         self.source = str(source)
         self._proc = None
+        self._stderr = None
 
     def __enter__(self):
+        # Keep diagnostic output off the pipe. Loading a large GGUF can emit
+        # enough metadata to fill a pipe before the first response is read.
+        self._stderr = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
+        try:
+            self._open()
+        except BaseException:
+            self._stderr.close()
+            self._stderr = None
+            raise
+        return self
+
+    def _open(self):
         self._proc = subprocess.Popen(
             [str(self.worker), "tokenize-portable", self.source],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self._stderr,
             encoding="utf-8",
             bufsize=1,
             env=dict(os.environ, CUDA_VISIBLE_DEVICES=""),
         )
-        return self
+
+    def _failure(self):
+        # Read at most 8 KiB from the end of this invocation's private log.
+        if self._proc.poll() is None:
+            return ValueError("tokenizer returned an incomplete calibration batch")
+        with open(self._stderr.fileno(), "rb", closefd=False) as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - 8192), os.SEEK_SET)
+            lines = stream.read(8192).decode("utf-8", errors="replace").strip().splitlines()
+        if lines:
+            return ValueError(lines[-1])
+        return ValueError("tokenizer returned an incomplete calibration batch")
 
     def encode(self, rows):
         if self._proc is None:
             raise RuntimeError("TokenizerSession must be used as a context manager")
-        if not rows:
-            return []
-        payload = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
-        try:
-            self._proc.stdin.write(payload)
-            self._proc.stdin.flush()
-        except BrokenPipeError:
-            pass
         encoded = []
-        for _ in rows:
+        for row in rows:
+            # Interleave acknowledgements. Writing the entire batch before
+            # draining stdout can deadlock when either pipe fills.
+            try:
+                self._proc.stdin.write(json.dumps(row, ensure_ascii=False) + "\n")
+                self._proc.stdin.flush()
+            except BrokenPipeError as error:
+                raise self._failure() from error
             line = self._proc.stdout.readline()
             if not line:
-                err = self._proc.stderr.read().strip().splitlines()
-                raise ValueError(err[-1] if err else "tokenizer returned an incomplete calibration batch")
+                raise self._failure()
             encoded.append(json.loads(line))
         return encoded
 
@@ -71,7 +98,9 @@ class TokenizerSession:
             try:
                 if self._proc.stdin and not self._proc.stdin.closed:
                     self._proc.stdin.close()
-                self._proc.wait(timeout=30)
+                code = self._proc.wait(timeout=30)
+                if code and exc_type is None:
+                    raise self._failure()
             except subprocess.TimeoutExpired:
                 self._proc.terminate()
                 try:
@@ -80,7 +109,12 @@ class TokenizerSession:
                     self._proc.kill()
                     self._proc.wait()
             finally:
+                if self._proc.stdout is not None:
+                    self._proc.stdout.close()
                 self._proc = None
+                if self._stderr is not None:
+                    self._stderr.close()
+                    self._stderr = None
 
 
 def encode_examples(worker, source, rows):
@@ -107,8 +141,13 @@ def tokenize(worker, source, rows, maximum, chunk):
     return _validate_encoded(encode_examples(worker, source, rows), maximum, chunk)
 
 
-def tokenize_pair(worker, source, train_rows, eval_rows, maximum, chunk):
+def tokenize_pair(worker, source, train_rows, eval_rows, maximum, chunk, *, streaming=False):
     """Tokenize train and validation splits in a single worker invocation."""
+    if streaming:
+        with TokenizerSession(worker, source) as session:
+            training = _validate_encoded(session.encode(train_rows), maximum, chunk)
+            validation = _validate_encoded(session.encode(eval_rows), maximum, chunk)
+        return training, validation
     combined = encode_examples(worker, source, list(train_rows) + list(eval_rows))
     split = len(train_rows)
     return (
