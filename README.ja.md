@@ -9,6 +9,15 @@ PHOTON Rebuiltは、PHOTONの公開論文を参考にした独自実装です。
 
 PHOTON Rebuiltは、対応するGGUFテキストモデルを `.photon` に変換し、PHOTON HierGenでローカル推論を行うプロジェクトです。**Shino Engine** は、`.photon` を実行するランタイムです。元モデルの重み、階層追加重み、実行設定を一つのファイルに収録します。元の重みはバイト単位でそのまま格納します。
 
+## α1.4.3（試験プレリリース）
+
+[α1.4.3のリリースノート](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.3-alpha) · [更新履歴](CHANGELOG.md)
+
+- CPU版PyTorchのMTP校正では、`--mtp-steps` と一緒に `--mtp-vocab-chunk-size N` を指定すると語彙方向の分割計算を有効にできます。元の目的関数と教師キャッシュは維持し、浮動小数点の丸めは異なる場合があります。近似的な勾配省略は行いません。
+- [Roofline・C++ソース診断](docs/roofline-auditor.md)は理論上の見積もりと字句上の手がかりを返します。速度・メモリ確保は実測しません。
+
+既定の動作とHierGen/RecGenの推論経路は変更していません。速度・メモリ・精度が一般に改善するとは確認していません。
+
 ## α1.4.2 (experimental prerelease)
 
 [α1.4.2のリリースノート](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.2-alpha.2) · [更新履歴](CHANGELOG.md)

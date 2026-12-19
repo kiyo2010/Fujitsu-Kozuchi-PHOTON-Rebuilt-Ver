@@ -9,6 +9,15 @@ PHOTON Rebuilt 是参考公开发表的 PHOTON 论文独立实现的项目。
 
 PHOTON Rebuilt 将兼容的 GGUF 文本模型转换为 `.photon` 模型包，以便通过 PHOTON HierGen 在本地运行。**Shino Engine** 是加载这些模型包的运行时。模型包包含原模型权重、层级附加权重和运行配置。原模型权重按原字节保存。
 
+## α1.4.3（实验性预发布）
+
+[α1.4.3 发布说明](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.3-alpha) · [更新日志](CHANGELOG.md)
+
+- CPU PyTorch 的 MTP 校准可将 `--mtp-vocab-chunk-size N` 与 `--mtp-steps` 一同使用，进行词表分块计算。目标函数和教师缓存策略不变，浮点舍入可能不同。不会筛除梯度。
+- [Roofline 与 C++ 源码诊断](docs/roofline-auditor.md) 提供离线估算和词法提示，不测量执行速度或内存分配。
+
+默认路径和 HierGen/RecGen 推理图不变。没有证据表明速度、内存或准确率普遍改善。
+
 ## α1.4.2 (experimental prerelease)
 
 [α1.4.2 发布说明](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.2-alpha.2) · [更新日志](CHANGELOG.md)

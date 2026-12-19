@@ -386,12 +386,28 @@ def cache_mtp_teacher_logits(model, target_h, mask, max_cache_bytes=256 << 20):
     return cached
 
 
-def mtp_batch_loss(model, hierarchy, h, e, target_h, target_ids, mask, cached_teacher=None):
+def mtp_batch_loss(model, hierarchy, h, e, target_h, target_ids, mask, cached_teacher=None, *, vocab_chunk_size=0):
     draft_h = hierarchy.predict_mtp(h, e)
     # The output head acts independently on each row. Select valid states
     # before projection to avoid materializing vocabulary-sized padded rows.
     valid = mask.reshape(-1)
-    d_flat = project_output_logits(model, draft_h.reshape(-1, draft_h.shape[-1])[valid])
+    draft = draft_h.reshape(-1, draft_h.shape[-1])[valid]
+    if vocab_chunk_size:
+        from photon_adapter.mtp_chunked_objective import mtp_chunked_objective
+
+        head = model.get_output_embeddings()
+        head = head if head is not None else model.get_input_embeddings()
+        cache = (cached_teacher.reshape(-1, cached_teacher.shape[-1])
+                 if cached_teacher is not None else None)
+        loss, acc = mtp_chunked_objective(
+            draft, target_h.reshape(-1, target_h.shape[-1])[valid],
+            target_ids.reshape(-1)[valid], head.weight.detach(),
+            head.bias.detach() if getattr(head, "bias", None) is not None else None,
+            cache, valid.cpu(), width=vocab_chunk_size,
+            softcap=getattr(model.config, "final_logit_softcap", None),
+        )
+        return loss, acc.item()
+    d_flat = project_output_logits(model, draft)
     with torch.no_grad():
         if cached_teacher is not None:
             t_flat = cached_teacher.reshape(-1, cached_teacher.shape[-1])[valid.cpu()].to(
@@ -409,7 +425,7 @@ def mtp_batch_loss(model, hierarchy, h, e, target_h, target_ids, mask, cached_te
     return kl + 0.1 * ce, acc
 
 
-def evaluate_mtp(model, hierarchy, samples, batch_size=64, cached_teacher=None):
+def evaluate_mtp(model, hierarchy, samples, batch_size=64, cached_teacher=None, *, vocab_chunk_size=0):
     h, e, th, tid, mask = samples
     total_loss, total_acc, total_count = 0.0, 0.0, 0
     with torch.no_grad():
@@ -419,19 +435,19 @@ def evaluate_mtp(model, hierarchy, samples, batch_size=64, cached_teacher=None):
             t_slice = cached_teacher[start:end] if cached_teacher is not None else None
             loss, acc = mtp_batch_loss(model, hierarchy, h[start:end], e[start:end],
                                        th[start:end], tid[start:end], mask[start:end],
-                                       cached_teacher=t_slice)
+                                       cached_teacher=t_slice, vocab_chunk_size=vocab_chunk_size)
             total_loss += loss.item() * weight
             total_acc += acc * weight
             total_count += weight
     return total_loss / total_count, total_acc / total_count
 
 
-def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device,optimizer_name="adamw"):
+def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device,optimizer_name="adamw", *, vocab_chunk_size=0):
     train_samples=collect_mtp_samples(model,hierarchy,training,tail,device)
     val_samples=collect_mtp_samples(model,hierarchy,validation,tail,device)
     train_teacher=cache_mtp_teacher_logits(model,train_samples[2],train_samples[4])
     val_teacher=cache_mtp_teacher_logits(model,val_samples[2],val_samples[4])
-    initial_loss,initial_acc=evaluate_mtp(model,hierarchy,val_samples,cached_teacher=val_teacher)
+    initial_loss,initial_acc=evaluate_mtp(model,hierarchy,val_samples,cached_teacher=val_teacher, vocab_chunk_size=vocab_chunk_size)
     if not np.isfinite(initial_loss):
         raise ValueError("non-finite initial MTP validation loss")
     mtp_params=[hierarchy.mtp_down.weight,hierarchy.mtp_up.weight]
@@ -452,10 +468,10 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device,optimizer
             t_batch = train_teacher[indices.cpu()] if train_teacher is not None else None
             loss, _ = mtp_batch_loss(model, hierarchy, h[indices], e[indices],
                                      th[indices], tid[indices], mask[indices],
-                                     cached_teacher=t_batch)
+                                     cached_teacher=t_batch, vocab_chunk_size=vocab_chunk_size)
         else:
             loss, _ = mtp_batch_loss(model, hierarchy, h, e, th, tid, mask,
-                                     cached_teacher=train_teacher)
+                                     cached_teacher=train_teacher, vocab_chunk_size=vocab_chunk_size)
         if not torch.isfinite(loss):
             raise ValueError("non-finite MTP calibration loss")
         loss.backward()
@@ -478,6 +494,7 @@ def train_mtp(model,hierarchy,training,validation,tail,steps,lr,device,optimizer
         "mtp_val_loss_initial": initial_loss,
         "mtp_val_loss_final": best_loss,
         "mtp_val_top1_acc": best_acc,
+        **({"mtp_vocab_chunk_size": vocab_chunk_size} if vocab_chunk_size else {}),
     }
 
 
@@ -636,7 +653,8 @@ def train(args,source,source_sha,path):
         if optimizer_name == "fused-adamw":
             audit["adamw_fused"] = bool(optimizer.defaults.get("fused"))
     if mtp_steps>0:
-        audit.update(train_mtp(model,hierarchy,training,validation,args.tail,args.steps,args.lr,device,optimizer_name=optimizer_name))
+        audit.update(train_mtp(model,hierarchy,training,validation,args.tail,args.steps,args.lr,device,optimizer_name=optimizer_name,
+                               vocab_chunk_size=getattr(args, "mtp_vocab_chunk_size", 0)))
     for label,file in (("train",args.train),("validation",args.validation)):
         with file.open("rb") as stream:audit[label+"_sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
     export(hierarchy,path,source_sha,config,audit)

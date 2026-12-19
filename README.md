@@ -9,6 +9,15 @@ This is an unofficial implementation, not an official Fujitsu project.
 
 PHOTON Rebuilt converts compatible GGUF text models into `.photon` bundles for local inference with PHOTON HierGen. **Shino Engine** is the runtime that runs these bundles. A bundle contains the original model weights, hierarchy weights, and runtime configuration. The original weights are stored byte for byte.
 
+## α1.4.3 (experimental prerelease)
+
+[α1.4.3 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.3-alpha) · [Changelog](CHANGELOG.md)
+
+- CPU Torch MTP calibration: opt in to vocabulary tiling with `--mtp-vocab-chunk-size N` alongside `--mtp-steps`. The original loss and teacher-cache policy are unchanged; floating-point rounding can differ. No gradient filtering.
+- [Roofline and C++ source diagnostic](docs/roofline-auditor.md): offline estimates and lexical hints, not measured speed or allocations.
+
+The default paths and the HierGen/RecGen inference graphs are unchanged. No general speed, memory, or accuracy improvement is claimed.
+
 ## α1.4.2 (experimental prerelease)
 
 [α1.4.2 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.2-alpha.2) · [Changelog](CHANGELOG.md)

@@ -10,6 +10,9 @@ PHOTON Rebuilt 是参考[市川佑馬博士等人的论文](https://aclanthology
 
 ## Community contributions / コミュニティの貢献 / 社区贡献
 
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #96](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/96): Inspired the opt-in vocabulary-tiled loss for CPU Torch MTP calibration. / CPU版PyTorchのMTP校正における、任意の語彙分割損失計算の着想。 / 为 CPU PyTorch MTP 校准的可选词表分块损失提供了思路。
+- [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #122](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/122): Inspired the corrected read-only Roofline and C++ source diagnostic. / 計算式を修正した読取専用Roofline・C++ソース診断の着想。 / 为经修正的只读 Roofline 与 C++ 源码诊断提供了思路。
+
 - [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #57](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/57) (partial / 一部 / 部分): Adapt the bounded teacher-logits cache for ICAE training. / ICAE向けの上限付き教師ロジットキャッシュを調整して取り込み。 / 调整并纳入 ICAE 的有容量上限的教师 logits 缓存。
 - [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #61](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/61) (partial / 一部 / 部分): Opt-in gradient checkpointing for the ICAE encoder. / ICAEエンコーダー向け任意の勾配チェックポイント。 / 为 ICAE 编码器提供可选的梯度检查点。
 - [@Quantum-Quasar](https://github.com/Quantum-Quasar), [PR #85](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/85) (adapted / 調整して取り込み / 经调整): Provide opt-in TEAL-style HierGen channel skipping. / HierGenに任意のTEAL方式チャネル省略を追加。 / 为 HierGen 添加可选的 TEAL 通道跳过。

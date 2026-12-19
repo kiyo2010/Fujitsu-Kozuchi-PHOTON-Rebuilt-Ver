@@ -431,7 +431,8 @@ def has_explicit_calibration_options(args):
                 or getattr(args, "response_kl_weight", 1.0) != 1.0
                 or getattr(args, "distill_loss", "kl") != "kl"
                 or getattr(args, "reuse_response_log_softmax", False)
-                or getattr(args, "stream_calibration_tokens", False))
+                or getattr(args, "stream_calibration_tokens", False)
+                or getattr(args, "mtp_vocab_chunk_size", 0))
 
 
 def convert_source(args, source_path, layout):
@@ -675,6 +676,8 @@ def main():
     make.add_argument("--salience-heads", type=int, choices=range(1, 9), metavar="1–8")
     make.add_argument("--nonlinear-mlp", action="store_true", default=None)
     make.add_argument("--mtp-steps", type=int, default=0, choices=range(5), metavar="0–4")
+    make.add_argument("--mtp-vocab-chunk-size", type=int, default=0, metavar="0–4096",
+                      help="CPU Torch MTP only: evaluate and differentiate the same loss in vocabulary tiles")
     start = commands.add_parser("run", help="Generate from stdin using a .photon file")
     start.add_argument("bundle", type=Path)
     start.add_argument("--bundle-cache", type=Path, default=Path(".photon/bundles"))
@@ -709,6 +712,11 @@ def main():
                 parser.error("--reuse-response-log-softmax requires CPU torch standard KL calibration")
             if args.distill_loss == "kl" and args.skew_alpha != 0.1:
                 parser.error("--skew-alpha requires --distill-loss shared_skew_kl")
+            if not 0 <= args.mtp_vocab_chunk_size <= 4096:
+                parser.error("--mtp-vocab-chunk-size must be between 0 and 4096")
+            if args.mtp_vocab_chunk_size and (not args.mtp_steps or args.calibration_device != "cpu"
+                                                or args.calibration_backend == "native"):
+                parser.error("--mtp-vocab-chunk-size requires CPU Torch calibration with --mtp-steps")
             if args.distill_loss != "kl" and (args.calibration_backend == "native" or args.mtp_steps > 0):
                 parser.error("shared skew KL is supported only in torch non-MTP calibration")
             if args.sidecar and has_explicit_calibration_options(args):

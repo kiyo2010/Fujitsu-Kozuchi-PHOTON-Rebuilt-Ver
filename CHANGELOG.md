@@ -1,5 +1,12 @@
 # Changelog / 更新履歴 / 更新日志
 
+## α1.4.3 — 2026-12-19
+
+- [PR #96](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/96) (adapted / 一部を調整して収録 / 调整后部分纳入): CPU Torch MTP calibration can optionally evaluate cross-entropy and forward KL in vocabulary tiles with `--mtp-vocab-chunk-size`. The dense objective, teacher cache and default path are preserved; approximate gradient filtering is excluded. / CPU版PyTorchのMTP校正で、`--mtp-vocab-chunk-size` によりクロスエントロピーと順方向KLを語彙ごとに分割計算できます。目的関数、教師キャッシュ、既定経路は維持し、近似的な勾配省略は含めていません。 / CPU PyTorch 的 MTP 校准可以通过 `--mtp-vocab-chunk-size` 分块计算交叉熵和正向 KL；保留原目标、教师缓存和默认路径，不纳入近似梯度筛除。
+- [PR #122](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/122) (adapted / 一部を調整して収録 / 调整后部分纳入): Add a read-only [Roofline and C++ source diagnostic](docs/roofline-auditor.md). It reports modeled traffic and lexical loop hints, not measured performance or heap allocations. / 読取専用の[Roofline・C++ソース診断](docs/roofline-auditor.md)を追加しました。理想化したデータ転送量とループ内の字句上の手がかりを出力し、実測性能やメモリ確保は判定しません。 / 添加只读的 [Roofline 与 C++ 源码诊断](docs/roofline-auditor.md)，输出理论流量与循环中的词法提示，不测量性能或实际堆分配。
+
+The paper’s hierarchy, context positions and causal masks are unchanged. The original PR branches were not included as-is. / 階層・文脈位置・因果マスクは変更していません。元PRをそのまま取り込んだものではありません。 / 层级、上下文位置和因果掩码不变，未直接并入原 PR 分支。
+
 ## α1.4.2 — 2026-12-19
 
 - [PR #57](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/pull/57) (partial / 一部 / 部分): Add an opt-in bounded CPU cache for frozen teacher logits in ICAE training. `--teacher-cache-mb` is off by default and preserves the logits' original dtype. / ICAE学習で凍結した教師モデルのロジットを保持する上限付きCPUキャッシュ `--teacher-cache-mb` を追加（既定OFF、元のデータ型を維持）。 / 为 ICAE 训练增加有容量上限的可选 CPU 教师 logits 缓存 `--teacher-cache-mb`，默认关闭并保留原数据类型。
