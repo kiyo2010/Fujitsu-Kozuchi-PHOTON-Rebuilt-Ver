@@ -11,13 +11,13 @@ PHOTON Rebuilt converts compatible GGUF text models into `.photon` bundles for l
 
 ## α1.4.2 (experimental prerelease)
 
-[α1.4.2 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.2-alpha) · [Changelog](CHANGELOG.md)
+[α1.4.2 release notes](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.2-alpha.2) · [Changelog](CHANGELOG.md)
 
 α1.4.2 adds opt-in ICAE encoder gradient checkpointing and a bounded cache for frozen-teacher logits, plus an experimental HierGen channel-skipping option. These options are off by default. Tests confirm specific execution paths, not faster training or improved reading accuracy.
 
 ### Cumulative α1.4.2 integration
 
-This tree extends the original α1.4.2 prerelease without changing the version number. See the [changelog](CHANGELOG.md) for the included portions and exclusions; the release link above still identifies the original tagged snapshot.
+See the [changelog](CHANGELOG.md) for which changes are included in α1.4.2 and which are not.
 
 The new optional runtime paths include bounded archived-record ranking, deferred coarse-context allocation, coarse prefill batching, a contiguous latent-prefix buffer, and a second same-parent proposal for stochastic MTP. The experimental exact-F16 file option stores only operators whose values survive lossless conversion and expands them to FP32 for inference. Optional training changes include a CPU teacher distribution cache, ICAE encoder checkpointing, and scoped distillation or evaluation options. Experimental paths remain off unless requested; the exact requirements vary by flag and model.
 

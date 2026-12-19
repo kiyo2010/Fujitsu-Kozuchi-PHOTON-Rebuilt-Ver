@@ -11,13 +11,13 @@ PHOTON Rebuilt 将兼容的 GGUF 文本模型转换为 `.photon` 模型包，以
 
 ## α1.4.2 (experimental prerelease)
 
-[α1.4.2 发布说明](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.2-alpha) · [更新日志](CHANGELOG.md)
+[α1.4.2 发布说明](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/releases/tag/v1.4.2-alpha.2) · [更新日志](CHANGELOG.md)
 
 α1.4.2 增加了可选的 ICAE 编码器梯度检查点、有容量上限的冻结教师 logits 缓存，以及实验性的 HierGen 通道跳过。以上选项默认关闭。测试验证了特定功能路径，未确认训练提速或阅读准确率提升。
 
 ### α1.4.2 累计集成
 
-此代码树在不改变版本号的情况下扩展最初的 α1.4.2 预发布。纳入部分和排除项目见[更新日志](CHANGELOG.md)。上方链接仍指向原始标签快照。
+α1.4.2 纳入及未纳入的改动见[更新日志](CHANGELOG.md)。
 
 新增可选运行路径包括有界档案检索、延迟粗粒度上下文分配、粗粒度预填充批处理、连续潜在前缀缓冲区，以及随机 MTP 的同父第二候选。实验性精确 F16 仅存储可无损转换的投影矩阵，并在推理时恢复 FP32。训练侧包括可选 CPU 教师分布缓存、ICAE 编码器梯度检查点及有范围限制的蒸馏和评估选项。实验路径默认不启用；适用条件取决于选项和模型。
 
